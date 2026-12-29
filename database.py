@@ -6,16 +6,18 @@ import secrets
 import sqlite3
 from datetime import datetime, timedelta
 
-DB_PATH = os.path.join("data", "seguridad.db")
-SELFIES_DIR = os.path.join("data", "selfies")
-ACTAS_DIR = os.path.join("data", "actas_herramientas")
-INCIDENCIAS_DIR = os.path.join("data", "incidencias")
-DOCS_RRHH_DIR = os.path.join("data", "documentos_empleados")
-DISCIPLINA_DIR = os.path.join("data", "evidencias_disciplina")
+_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(_BASE_DIR, "data")
+DB_PATH = os.path.join(DATA_DIR, "seguridad.db")
+SELFIES_DIR = os.path.join(DATA_DIR, "selfies")
+ACTAS_DIR = os.path.join(DATA_DIR, "actas_herramientas")
+INCIDENCIAS_DIR = os.path.join(DATA_DIR, "incidencias")
+DOCS_RRHH_DIR = os.path.join(DATA_DIR, "documentos_empleados")
+DISCIPLINA_DIR = os.path.join(DATA_DIR, "evidencias_disciplina")
 
 
 def get_connection() -> sqlite3.Connection:
-    os.makedirs("data", exist_ok=True)
+    os.makedirs(DATA_DIR, exist_ok=True)
     os.makedirs(SELFIES_DIR, exist_ok=True)
     os.makedirs(ACTAS_DIR, exist_ok=True)
     os.makedirs(INCIDENCIAS_DIR, exist_ok=True)
@@ -1070,14 +1072,22 @@ def init_db() -> None:
         )
 
 
-    cur.executemany(
-        "INSERT OR IGNORE INTO localidades (nombre, descripcion) VALUES (?, ?)",
-        [
-            ("Sevilla", "Zona operativa Sevilla y parque logístico"),
-            ("Córdoba", "Zona operativa Córdoba capital y entorno"),
-            ("Rute", "Zona operativa Rute y planta sur"),
-        ],
-    )
+    ya_seed_loc = cur.execute(
+        "SELECT valor FROM configuracion_sistema WHERE clave = 'localidades_seed_v1'"
+    ).fetchone()
+    if not ya_seed_loc:
+        if cur.execute("SELECT COUNT(*) FROM localidades").fetchone()[0] == 0:
+            cur.executemany(
+                "INSERT OR IGNORE INTO localidades (nombre, descripcion) VALUES (?, ?)",
+                [
+                    ("Sevilla", "Zona operativa Sevilla y parque logístico"),
+                    ("Córdoba", "Zona operativa Córdoba capital y entorno"),
+                    ("Rute", "Zona operativa Rute y planta sur"),
+                ],
+            )
+        cur.execute(
+            "INSERT OR REPLACE INTO configuracion_sistema (clave, valor) VALUES ('localidades_seed_v1', '1')"
+        )
 
     if cur.execute("SELECT COUNT(*) FROM herramientas_personal").fetchone()[0] == 0:
         emp_ids = [r["id"] for r in cur.execute("SELECT id FROM empleados ORDER BY id LIMIT 2").fetchall()]
@@ -1131,17 +1141,25 @@ def init_db() -> None:
 
 
 
-    cur.executemany(
-        "INSERT OR IGNORE INTO tipos_infraccion (nombre, activo) VALUES (?, 1)",
-        [
-            ("Llegada tardía",),
-            ("Uniforme incompleto",),
-            ("Uso indebido del teléfono",),
-            ("Abandono temporal de puesto",),
-            ("Omisión de ronda",),
-            ("Dormido en servicio",),
-        ],
-    )
+    ya_seed_inf = cur.execute(
+        "SELECT valor FROM configuracion_sistema WHERE clave = 'tipos_infraccion_seed_v1'"
+    ).fetchone()
+    if not ya_seed_inf:
+        if cur.execute("SELECT COUNT(*) FROM tipos_infraccion").fetchone()[0] == 0:
+            cur.executemany(
+                "INSERT OR IGNORE INTO tipos_infraccion (nombre, activo) VALUES (?, 1)",
+                [
+                    ("Llegada tardía",),
+                    ("Uniforme incompleto",),
+                    ("Uso indebido del teléfono",),
+                    ("Abandono temporal de puesto",),
+                    ("Omisión de ronda",),
+                    ("Dormido en servicio",),
+                ],
+            )
+        cur.execute(
+            "INSERT OR REPLACE INTO configuracion_sistema (clave, valor) VALUES ('tipos_infraccion_seed_v1', '1')"
+        )
 
     cur.execute(
         "UPDATE faltas_disciplinarias SET fecha_registro = fecha WHERE fecha_registro IS NULL OR TRIM(fecha_registro) = ''"

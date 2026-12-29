@@ -1662,6 +1662,22 @@ st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 init_db()
 
 
+def _form_rev(form_id: str) -> int:
+    return int(st.session_state.get(f"_frev_{form_id}", 0))
+
+
+def _reset_form_y_avisar(form_id: str, mensaje: str = "", icono: str = "✅") -> None:
+    st.session_state[f"_frev_{form_id}"] = _form_rev(form_id) + 1
+    if mensaje:
+        st.session_state[f"_fflash_{form_id}"] = f"{icono} {mensaje}" if icono and not str(mensaje).startswith(icono) else str(mensaje)
+
+
+def _mostrar_aviso_form(form_id: str) -> None:
+    av = st.session_state.pop(f"_fflash_{form_id}", None)
+    if av:
+        st.success(av)
+
+
 def _val_celda(fila, col, respaldo="—"):
     if col not in fila.index:
         return respaldo
@@ -2027,23 +2043,20 @@ def editar_localidad(nombre_actual: str, nuevo_nombre: str, nueva_desc: str = ""
     desc_c = (nueva_desc or "").strip()
     if not nuevo_c:
         return False, "El nombre de la localidad no puede estar vacío."
+    actual_cf = actual_c.casefold()
+    nuevo_cf = nuevo_c.casefold()
     conn = get_connection()
-    dup = conn.execute(
-        "SELECT id FROM localidades WHERE lower(nombre) = lower(?) AND lower(nombre) != lower(?)",
-        (nuevo_c, actual_c),
-    ).fetchone()
+    filas_loc = conn.execute("SELECT id, nombre FROM localidades").fetchall()
+    dup = next((r for r in filas_loc if (r["nombre"] or "").strip().casefold() == nuevo_cf and (r["nombre"] or "").strip().casefold() != actual_cf), None)
     if dup:
         conn.close()
         return False, f"Ya existe otra localidad llamada '{nuevo_c}'."
 
-    existe_actual = conn.execute(
-        "SELECT id FROM localidades WHERE lower(nombre) = lower(?)",
-        (actual_c,),
-    ).fetchone()
+    existe_actual = next((r for r in filas_loc if (r["nombre"] or "").strip().casefold() == actual_cf), None)
     if existe_actual:
         conn.execute(
             "UPDATE localidades SET nombre = ?, descripcion = ? WHERE id = ?",
-            (nuevo_c, desc_c, existe_actual["id"]),
+            (nuevo_c, desc_c, int(existe_actual["id"])),
         )
     else:
         conn.execute(
@@ -2052,8 +2065,12 @@ def editar_localidad(nombre_actual: str, nuevo_nombre: str, nueva_desc: str = ""
         )
 
     if nuevo_c != actual_c:
-        conn.execute("UPDATE puestos_trabajo SET localidad = ? WHERE localidad = ?", (nuevo_c, actual_c))
-        conn.execute("UPDATE usuarios SET localidad_asignada = ? WHERE localidad_asignada = ?", (nuevo_c, actual_c))
+        for rp in conn.execute("SELECT id, localidad FROM puestos_trabajo").fetchall():
+            if (rp["localidad"] or "").strip().casefold() == actual_cf:
+                conn.execute("UPDATE puestos_trabajo SET localidad = ? WHERE id = ?", (nuevo_c, int(rp["id"])))
+        for ru in conn.execute("SELECT id, localidad_asignada FROM usuarios").fetchall():
+            if (ru["localidad_asignada"] or "").strip().casefold() == actual_cf:
+                conn.execute("UPDATE usuarios SET localidad_asignada = ? WHERE id = ?", (nuevo_c, int(ru["id"])))
 
     conn.commit()
     conn.close()
@@ -2062,21 +2079,31 @@ def editar_localidad(nombre_actual: str, nuevo_nombre: str, nueva_desc: str = ""
 
 def eliminar_localidad(nombre_loc: str):
     loc_c = (nombre_loc or "").strip()
+    loc_cf = loc_c.casefold()
     conn = get_connection()
-    n_garitas = conn.execute(
-        "SELECT COUNT(*) FROM puestos_trabajo WHERE localidad = ?",
-        (loc_c,),
-    ).fetchone()[0]
-    if n_garitas > 0:
+    puestos_match = [
+        r for r in conn.execute("SELECT id, localidad FROM puestos_trabajo").fetchall()
+        if (r["localidad"] or "").strip().casefold() == loc_cf
+    ]
+    if puestos_match:
         conn.close()
         return (
             False,
-            f"No se puede borrar '{loc_c}' porque todavía tiene {n_garitas} garita(s) asignada(s). "
-            "Cámbialas de localidad o elimínalas primero.",
+            f"No se puede borrar '{loc_c}' porque todavía tiene {len(puestos_match)} puesto(s)/garita(s) asignado(s). "
+            "Cámbialos de localidad o elimínalos primero desde Control de Operaciones.",
         )
 
-    conn.execute("DELETE FROM localidades WHERE lower(nombre) = lower(?)", (loc_c,))
-    conn.execute("UPDATE usuarios SET localidad_asignada = 'Todas' WHERE lower(localidad_asignada) = lower(?)", (loc_c,))
+    ids_borrar = [
+        int(r["id"]) for r in conn.execute("SELECT id, nombre FROM localidades").fetchall()
+        if (r["nombre"] or "").strip().casefold() == loc_cf
+    ]
+    for lid in ids_borrar:
+        conn.execute("DELETE FROM localidades WHERE id = ?", (lid,))
+
+    for ru in conn.execute("SELECT id, localidad_asignada FROM usuarios").fetchall():
+        if (ru["localidad_asignada"] or "").strip().casefold() == loc_cf:
+            conn.execute("UPDATE usuarios SET localidad_asignada = 'Todas' WHERE id = ?", (int(ru["id"]),))
+
     conn.commit()
     conn.close()
     return True, f"Localidad '{loc_c}' eliminada correctamente."
@@ -8654,7 +8681,9 @@ if modulo_key == "control_operaciones":
             # Programar nuevo turno rápido (trasladado desde Asistencia y Ponche para evitar repeticiones)
             if puede_editar_ops:
                 with st.expander("➕ Programar nuevo turno / horario en un puesto", expanded=False):
-                    with st.form("form_ops_nuevo_turno", clear_on_submit=True):
+                    _mostrar_aviso_form("form_ops_nuevo_turno")
+                    _r_form_ops_nuevo_turno = _form_rev("form_ops_nuevo_turno")
+                    with st.form(f"form_ops_nuevo_turno_{_r_form_ops_nuevo_turno}"):
                         nt1, nt2, nt3 = st.columns([1.3, 1.3, 0.85])
                         opc_emp_nt = [None] + empleados_df["id"].tolist()
                         nt_emp = nt1.selectbox(
@@ -8706,7 +8735,7 @@ if modulo_key == "control_operaciones":
                                 tipo_turno=nt_tipo,
                             )
                             if ok_nt:
-                                st.success(msg_nt)
+                                _reset_form_y_avisar("form_ops_nuevo_turno", msg_nt)
                                 st.rerun()
                             else:
                                 st.error(msg_nt)
@@ -8823,7 +8852,9 @@ if modulo_key == "control_operaciones":
                             st.rerun()
 
             with st.container(border=True):
-                with st.form("form_ops_puesto_servicio"):
+                _mostrar_aviso_form("form_ops_puesto_servicio")
+                _r_form_ops_puesto_servicio = _form_rev("form_ops_puesto_servicio")
+                with st.form(f"form_ops_puesto_servicio_{_r_form_ops_puesto_servicio}"):
                     st.markdown("**1. Cliente, Ubicación y Contacto**")
                     s1, s2, s3 = st.columns([1.2, 1.2, 1.1])
                     cli_ids_all = [None] + empresas_df["id"].tolist()
@@ -8841,7 +8872,7 @@ if modulo_key == "control_operaciones":
                     f_cli_new = s2.text_input("Nombre del nuevo cliente (si elegiste Nuevo)", placeholder="Ej. Grupo Logístico Atlas")
                     f_p_nom = s3.text_input("Nombre del puesto / servicio *", value=str(puesto_edit_obj["nombre"]) if puesto_edit_obj is not None else "", placeholder="Ej. Acceso Norte 24h")
 
-                    locs_form = sorted(set(puestos_df["localidad"].dropna().tolist()) | set(localidades_df["nombre"].dropna().tolist()) | {"Sevilla"})
+                    locs_form = sorted(set(puestos_df["localidad"].dropna().tolist()) | set(localidades_df["nombre"].dropna().tolist())) or ["General"]
                     idx_lf = locs_form.index(puesto_edit_obj["localidad"]) if (puesto_edit_obj is not None and puesto_edit_obj["localidad"] in locs_form) else 0
                     s4, s5, s6, s7 = st.columns([0.9, 1.4, 1.0, 0.9])
                     f_loc = s4.selectbox("Localidad *", locs_form, index=idx_lf)
@@ -8931,7 +8962,7 @@ if modulo_key == "control_operaciones":
                             radio_metros=f_rad,
                         )
                         if ok_ps:
-                            st.success(msg_ps)
+                            _reset_form_y_avisar("form_ops_puesto_servicio", msg_ps)
                             st.rerun()
                         else:
                             st.error(msg_ps)
@@ -9629,7 +9660,9 @@ elif modulo_key == "mi_portal_horas":
         )
 
     with st.expander("➕ Solicitar un Anticipo de Salario o Préstamo (sujeto a aprobación de Finanzas/Admin)", expanded=False):
-        with st.form("form_vig_solicitar_anticipo", clear_on_submit=True):
+        _mostrar_aviso_form("form_vig_solicitar_anticipo")
+        _r_form_vig_solicitar_anticipo = _form_rev("form_vig_solicitar_anticipo")
+        with st.form(f"form_vig_solicitar_anticipo_{_r_form_vig_solicitar_anticipo}"):
             sv1, sv2, sv3 = st.columns([1.0, 1.1, 0.9])
             sv_tipo = sv1.selectbox("Tipo de solicitud *", ["ANTICIPO", "PRESTAMO"], format_func=lambda x: "Anticipo de salario" if x == "ANTICIPO" else "Préstamo personal")
             sv_monto = sv2.number_input(f"Monto solicitado ({moneda_sim}) *", min_value=1.0, max_value=1000000.0, value=max(10.0, round(conv(77.52), 0)), step=10.0)
@@ -9648,7 +9681,7 @@ elif modulo_key == "mi_portal_horas":
                     aprobar_directo=False,
                 )
                 if ok_sv:
-                    st.success(msg_sv)
+                    _reset_form_y_avisar("form_vig_solicitar_anticipo", msg_sv)
                     st.rerun()
                 else:
                     st.error(msg_sv)
@@ -9900,7 +9933,9 @@ elif modulo_key == "reportar_incidencia":
 
     st.subheader("1. Reportar Nueva Incidencia")
     with st.container(border=True):
-        with st.form("form_reportar_incidencia", clear_on_submit=True):
+        _mostrar_aviso_form("form_reportar_incidencia")
+        _r_form_reportar_incidencia = _form_rev("form_reportar_incidencia")
+        with st.form(f"form_reportar_incidencia_{_r_form_reportar_incidencia}"):
             ci1, ci2 = st.columns(2)
             inc_puesto_id = ci1.selectbox(
                 "Puesto / Garita donde ocurrió *",
@@ -9948,7 +9983,7 @@ elif modulo_key == "reportar_incidencia":
                     evidencia_nombre=inc_archivo.name if inc_archivo else "",
                 )
                 if ok_i:
-                    st.success(msg_i)
+                    _reset_form_y_avisar("form_reportar_incidencia", msg_i)
                     st.rerun()
                 else:
                     st.error(msg_i)
@@ -10135,7 +10170,9 @@ elif modulo_key == "solicitar_permiso":
 
     st.subheader("1. Nueva Solicitud de Permiso")
     with st.container(border=True):
-        with st.form("form_solicitud_permiso_vig", clear_on_submit=True):
+        _mostrar_aviso_form("form_solicitud_permiso_vig")
+        _r_form_solicitud_permiso_vig = _form_rev("form_solicitud_permiso_vig")
+        with st.form(f"form_solicitud_permiso_vig_{_r_form_solicitud_permiso_vig}"):
             sp1, sp2, sp3 = st.columns([1.4, 1.0, 1.0])
             sp_tipo = sp1.selectbox("Motivo / Tipo de permiso *", TIPOS_PERMISO_AUSENCIA)
             sp_desde = sp2.date_input("📅 Fecha de inicio *", value=date.today() + timedelta(days=1))
@@ -10157,7 +10194,7 @@ elif modulo_key == "solicitar_permiso":
                     motivo=sp_motivo,
                 )
                 if ok_sp:
-                    st.success(msg_sp)
+                    _reset_form_y_avisar("form_solicitud_permiso_vig", msg_sp)
                     st.rerun()
                 else:
                     st.error(msg_sp)
@@ -11153,7 +11190,9 @@ elif modulo_key == "control_personal":
                     if puede_gestionar_rrhh:
                         st.markdown("**📤 Subir Nuevo Documento al Expediente**")
                         with st.container(border=True):
-                            with st.form(f"form_upload_doc_{emp_exp_id}", clear_on_submit=True):
+                            _mostrar_aviso_form("form_upload_doc")
+                            _r_form_upload_doc = _form_rev("form_upload_doc")
+                            with st.form(f"form_upload_doc_{emp_exp_id}_{_r_form_upload_doc}"):
                                 ud1, ud2 = st.columns(2)
                                 doc_tipo = ud1.selectbox("Tipo de documento *", TIPOS_DOCUMENTO_RRHH)
                                 doc_tit = ud2.text_input("Título / Descripción *", placeholder="Ej. Contrato laboral 2026, Cédula frontal y reverso...")
@@ -11176,7 +11215,7 @@ elif modulo_key == "control_personal":
                                         subido_por=usuario_actual["username"],
                                     )
                                     if ok_d:
-                                        st.success(msg_d)
+                                        _reset_form_y_avisar("form_upload_doc", msg_d)
                                         st.rerun()
                                     else:
                                         st.error(msg_d)
@@ -11214,7 +11253,9 @@ elif modulo_key == "control_personal":
                     if puede_gestionar_rrhh and int(er["activo"]) == 1:
                         st.markdown("**➕ Registrar Aumento Salarial, Cambio de Puesto o Renovación de Contrato**")
                         with st.container(border=True):
-                            with st.form(f"form_cambio_sal_{emp_exp_id}", clear_on_submit=True):
+                            _mostrar_aviso_form("form_cambio_sal")
+                            _r_form_cambio_sal = _form_rev("form_cambio_sal")
+                            with st.form(f"form_cambio_sal_{emp_exp_id}_{_r_form_cambio_sal}"):
                                 cs1, cs2, cs3 = st.columns(3)
                                 ev_tipo = cs1.selectbox(
                                     "Tipo de movimiento",
@@ -11260,7 +11301,7 @@ elif modulo_key == "control_personal":
                                         registrado_por=usuario_actual["username"],
                                     )
                                     if ok_cs:
-                                        st.success(msg_cs)
+                                        _reset_form_y_avisar("form_cambio_sal", msg_cs)
                                         st.rerun()
                                     else:
                                         st.error(msg_cs)
@@ -11397,7 +11438,9 @@ elif modulo_key == "control_personal":
         cod_sug_emp = f"VIG-{sig_num_emp:03d}"
 
         with st.container(border=True):
-            with st.form("form_alta_empleado_rrhh", clear_on_submit=True):
+            _mostrar_aviso_form("form_alta_empleado_rrhh")
+            _r_form_alta_empleado_rrhh = _form_rev("form_alta_empleado_rrhh")
+            with st.form(f"form_alta_empleado_rrhh_{_r_form_alta_empleado_rrhh}"):
                 st.markdown("**1. Datos Personales y Contacto**")
                 a1, a2, a3, a4 = st.columns([0.85, 1.4, 1.0, 1.0])
                 in_cod = a1.text_input("Código *", value=cod_sug_emp)
@@ -11491,7 +11534,7 @@ elif modulo_key == "control_personal":
                             msg_extra = f" Cuenta creada: @{u_gen}." if ok_u else f" (Aviso usuario: {msg_u})"
                         st.session_state["rrhh_emp_sel_id"] = int(nuevo_emp_id)
                         st.session_state["rrhh_vista"] = "expediente"
-                        st.success(msg_new + msg_extra)
+                        _reset_form_y_avisar("form_alta_empleado_rrhh", msg_new + msg_extra)
                         st.rerun()
                     else:
                         st.error(msg_new)
@@ -12129,7 +12172,9 @@ elif modulo_key == "marcaje_movil":
                 st.session_state["att_mostrar_form_corr"] = False
                 st.rerun()
 
-            with st.form("form_solicitud_corr_ponche"):
+            _mostrar_aviso_form("form_solicitud_corr_ponche")
+            _r_form_solicitud_corr_ponche = _form_rev("form_solicitud_corr_ponche")
+            with st.form(f"form_solicitud_corr_ponche_{_r_form_solicitud_corr_ponche}"):
                 fics_emp_all = fichajes_df[fichajes_df["empleado_id"] == emp_att_id].head(25) if not fichajes_df.empty else pd.DataFrame()
                 opc_fic_cor = [None] + fics_emp_all["id"].tolist()
                 fc_sel = st.selectbox(
@@ -12178,7 +12223,7 @@ elif modulo_key == "marcaje_movil":
                     )
                     if ok_sc:
                         st.session_state["att_mostrar_form_corr"] = False
-                        st.success(msg_sc)
+                        _reset_form_y_avisar("form_solicitud_corr_ponche", msg_sc)
                         st.rerun()
                     else:
                         st.error(msg_sc)
@@ -13808,7 +13853,9 @@ elif modulo_key == "finanzas_contabilidad":
             if puede_gestionar_nom:
                 with st.container(border=True):
                     st.markdown("**➕ Registrar Nuevo Anticipo de Salario o Préstamo**")
-                    with st.form("form_fin_nuevo_anticipo", clear_on_submit=True):
+                    _mostrar_aviso_form("form_fin_nuevo_anticipo")
+                    _r_form_fin_nuevo_anticipo = _form_rev("form_fin_nuevo_anticipo")
+                    with st.form(f"form_fin_nuevo_anticipo_{_r_form_fin_nuevo_anticipo}"):
                         na1, na2, na3, na4 = st.columns([1.4, 0.95, 1.0, 0.85])
                         na_emp = na1.selectbox(
                             "Empleado *",
@@ -13834,7 +13881,7 @@ elif modulo_key == "finanzas_contabilidad":
                                 aprobar_directo=na_apr_dir, aprobado_por=usuario_actual["nombre_completo"],
                             )
                             if ok_na:
-                                st.success(msg_na)
+                                _reset_form_y_avisar("form_fin_nuevo_anticipo", msg_na)
                                 st.rerun()
                             else:
                                 st.error(msg_na)
@@ -13896,7 +13943,9 @@ elif modulo_key == "finanzas_contabilidad":
             if puede_gestionar_nom:
                 with st.container(border=True):
                     st.markdown("**➕ Registrar Bonificación o Descuento Autorizado**")
-                    with st.form("form_nom_novedad", clear_on_submit=True):
+                    _mostrar_aviso_form("form_nom_novedad")
+                    _r_form_nom_novedad = _form_rev("form_nom_novedad")
+                    with st.form(f"form_nom_novedad_{_r_form_nom_novedad}"):
                         nv1, nv2, nv3, nv4 = st.columns([1.35, 1.0, 1.0, 0.9])
                         nv_emp = nv1.selectbox(
                             "Empleado *",
@@ -13917,7 +13966,7 @@ elif modulo_key == "finanzas_contabilidad":
                                 nv_mot, usuario_actual["username"], aprobar_directo=nv_apr, aprobado_por=usuario_actual["nombre_completo"],
                             )
                             if ok_nv:
-                                st.success(msg_nv)
+                                _reset_form_y_avisar("form_nom_novedad", msg_nv)
                                 st.rerun()
                             else:
                                 st.error(msg_nv)
@@ -14080,7 +14129,9 @@ elif modulo_key == "finanzas_contabilidad":
         with tg_1:
             if puede_editar_ctb:
                 with st.expander("➕ Registrar nuevo gasto operativo", expanded=False):
-                    with st.form("form_ctb_nuevo_gasto", clear_on_submit=True):
+                    _mostrar_aviso_form("form_ctb_nuevo_gasto")
+                    _r_form_ctb_nuevo_gasto = _form_rev("form_ctb_nuevo_gasto")
+                    with st.form(f"form_ctb_nuevo_gasto_{_r_form_ctb_nuevo_gasto}"):
                         gg1, gg2, gg3, gg4 = st.columns([0.95, 1.25, 1.2, 0.9])
                         g_fec = gg1.date_input("Fecha *", value=hoy_ctb)
                         g_cat = gg2.selectbox("Categoría *", CATEGORIAS_GASTO_CTB)
@@ -14113,7 +14164,7 @@ elif modulo_key == "finanzas_contabilidad":
                                 notas=g_not, actor=usuario_actual["username"],
                             )
                             if ok_g:
-                                st.success(msg_g)
+                                _reset_form_y_avisar("form_ctb_nuevo_gasto", msg_g)
                                 st.rerun()
                             else:
                                 st.error(msg_g)
@@ -14185,7 +14236,9 @@ elif modulo_key == "finanzas_contabilidad":
 
             if puede_editar_ctb:
                 with st.expander("➕ Registrar nueva factura / obligación de proveedor (CxP)", expanded=False):
-                    with st.form("form_ctb_nueva_cxp", clear_on_submit=True):
+                    _mostrar_aviso_form("form_ctb_nueva_cxp")
+                    _r_form_ctb_nueva_cxp = _form_rev("form_ctb_nueva_cxp")
+                    with st.form(f"form_ctb_nueva_cxp_{_r_form_ctb_nueva_cxp}"):
                         cx1, cx2, cx3 = st.columns([1.3, 1.1, 1.0])
                         cx_prov = cx1.text_input("Proveedor *")
                         cx_cat = cx2.selectbox("Categoría *", CATEGORIAS_GASTO_CTB)
@@ -14205,7 +14258,7 @@ elif modulo_key == "finanzas_contabilidad":
                                 puesto_id=cx_pue, referencia=cx_ref, notas="", actor=usuario_actual["username"],
                             )
                             if ok_cx:
-                                st.success(msg_cx)
+                                _reset_form_y_avisar("form_ctb_nueva_cxp", msg_cx)
                                 st.rerun()
                             else:
                                 st.error(msg_cx)
@@ -14229,7 +14282,9 @@ elif modulo_key == "finanzas_contabilidad":
                 cxp_ab = cxp_df[cxp_df["estado"] != "PAGADA"]
                 if puede_editar_ctb and not cxp_ab.empty and not ctas_raw_df.empty:
                     st.markdown("**💳 Registrar Pago de Obligación (descuenta de Caja / Banco)**")
-                    with st.form("form_ctb_pagar_cxp"):
+                    _mostrar_aviso_form("form_ctb_pagar_cxp")
+                    _r_form_ctb_pagar_cxp = _form_rev("form_ctb_pagar_cxp")
+                    with st.form(f"form_ctb_pagar_cxp_{_r_form_ctb_pagar_cxp}"):
                         pc1, pc2, pc3, pc4 = st.columns([1.6, 1.2, 0.9, 0.9])
                         cx_pay_id = pc1.selectbox(
                             "Obligación a pagar *",
@@ -14248,7 +14303,7 @@ elif modulo_key == "finanzas_contabilidad":
                                 referencia=cx_pay_ref, notas="", actor=usuario_actual["username"],
                             )
                             if ok_p:
-                                st.success(msg_p)
+                                _reset_form_y_avisar("form_ctb_pagar_cxp", msg_p)
                                 st.rerun()
                             else:
                                 st.error(msg_p)
@@ -14358,7 +14413,9 @@ elif modulo_key == "finanzas_contabilidad":
                 c_b_izq, c_b_der = st.columns(2, gap="medium")
                 with c_b_izq:
                     with st.expander("➕ Agregar nueva cuenta bancaria / caja / tarjeta", expanded=False):
-                        with st.form("form_ctb_new_cta", clear_on_submit=True):
+                        _mostrar_aviso_form("form_ctb_new_cta")
+                        _r_form_ctb_new_cta = _form_rev("form_ctb_new_cta")
+                        with st.form(f"form_ctb_new_cta_{_r_form_ctb_new_cta}"):
                             nc_nom = st.text_input("Nombre de la cuenta *", placeholder="Ej. Banco BHD Dólares")
                             nc_t1, nc_t2 = st.columns(2)
                             nc_tip = nc_t1.selectbox("Tipo", ["BANCO", "CAJA", "TARJETA"])
@@ -14373,7 +14430,7 @@ elif modulo_key == "finanzas_contabilidad":
                                     round(nc_si / moneda_tasa, 2), round(nc_se / moneda_tasa, 2),
                                 )
                                 if ok_nc:
-                                    st.success(msg_nc)
+                                    _reset_form_y_avisar("form_ctb_new_cta", msg_nc)
                                     st.rerun()
                                 else:
                                     st.error(msg_nc)
@@ -14382,7 +14439,9 @@ elif modulo_key == "finanzas_contabilidad":
                     with st.expander("➕ Registrar movimiento bancario o transferencia", expanded=False):
                         modo_mv = st.radio("Operación", ["Movimiento / Comisión / Nómina", "Transferencia interna"], horizontal=True, key="ctb_mv_modo")
                         if modo_mv == "Movimiento / Comisión / Nómina":
-                            with st.form("form_ctb_new_mov", clear_on_submit=True):
+                            _mostrar_aviso_form("form_ctb_new_mov")
+                            _r_form_ctb_new_mov = _form_rev("form_ctb_new_mov")
+                            with st.form(f"form_ctb_new_mov_{_r_form_ctb_new_mov}"):
                                 mv1, mv2 = st.columns(2)
                                 mv_cta = mv1.selectbox("Cuenta *", ctas_raw_df["id"].tolist(), format_func=lambda cid: ctas_raw_df.loc[ctas_raw_df["id"] == cid, "nombre"].values[0])
                                 mv_tip = mv2.selectbox("Tipo *", list(TIPOS_MOV_BANCO_LABELS.keys()), format_func=lambda k: TIPOS_MOV_BANCO_LABELS[k])
@@ -14397,12 +14456,14 @@ elif modulo_key == "finanzas_contabilidad":
                                         round(mv_mon / moneda_tasa, 2), True, usuario_actual["username"],
                                     )
                                     if ok_mv:
-                                        st.success(msg_mv)
+                                        _reset_form_y_avisar("form_ctb_new_mov", msg_mv)
                                         st.rerun()
                                     else:
                                         st.error(msg_mv)
                         else:
-                            with st.form("form_ctb_transf", clear_on_submit=True):
+                            _mostrar_aviso_form("form_ctb_transf")
+                            _r_form_ctb_transf = _form_rev("form_ctb_transf")
+                            with st.form(f"form_ctb_transf_{_r_form_ctb_transf}"):
                                 tr1, tr2 = st.columns(2)
                                 tr_ori = tr1.selectbox("Cuenta Origen", ctas_raw_df["id"].tolist(), format_func=lambda cid: ctas_raw_df.loc[ctas_raw_df["id"] == cid, "nombre"].values[0])
                                 tr_des = tr2.selectbox("Cuenta Destino", ctas_raw_df["id"].tolist(), index=min(1, len(ctas_raw_df) - 1), format_func=lambda cid: ctas_raw_df.loc[ctas_raw_df["id"] == cid, "nombre"].values[0])
@@ -14416,7 +14477,7 @@ elif modulo_key == "finanzas_contabilidad":
                                         "", tr_con, usuario_actual["username"],
                                     )
                                     if ok_tr:
-                                        st.success(msg_tr)
+                                        _reset_form_y_avisar("form_ctb_transf", msg_tr)
                                         st.rerun()
                                     else:
                                         st.error(msg_tr)
@@ -14509,7 +14570,9 @@ elif modulo_key == "finanzas_contabilidad":
 
             if puede_editar_ctb:
                 with st.expander("➕ Registrar nuevo activo fijo (mobiliario, vehículo, cómputo, CCTV)", expanded=False):
-                    with st.form("form_ctb_new_activo", clear_on_submit=True):
+                    _mostrar_aviso_form("form_ctb_new_activo")
+                    _r_form_ctb_new_activo = _form_rev("form_ctb_new_activo")
+                    with st.form(f"form_ctb_new_activo_{_r_form_ctb_new_activo}"):
                         af1, af2, af3 = st.columns([0.9, 1.5, 1.1])
                         a_cod = af1.text_input("Código *", value=f"ACT-{len(activos_df) + 1:03d}")
                         a_nom = af2.text_input("Nombre del activo *", placeholder="Ej. DVR + 8 Cámaras IP")
@@ -14529,7 +14592,7 @@ elif modulo_key == "finanzas_contabilidad":
                                 int(a_vid), a_pue, a_not, usuario_actual["username"],
                             )
                             if ok_af:
-                                st.success(msg_af)
+                                _reset_form_y_avisar("form_ctb_new_activo", msg_af)
                                 st.rerun()
                             else:
                                 st.error(msg_af)
@@ -15331,7 +15394,9 @@ elif modulo_key == "clientes_facturacion":
                     cli_ed_row = cli_df.loc[cli_df["id"] == cli_ed_id].iloc[0]
 
                 with st.container(border=True):
-                    with st.form("form_cf_cliente_fiscal"):
+                    _mostrar_aviso_form("form_cf_cliente_fiscal")
+                    _r_form_cf_cliente_fiscal = _form_rev("form_cf_cliente_fiscal")
+                    with st.form(f"form_cf_cliente_fiscal_{_r_form_cf_cliente_fiscal}"):
                         fc1, fc2, fc3 = st.columns([1.2, 1.3, 1.0])
                         c_nom = fc1.text_input("Nombre comercial *", value=str(cli_ed_row["nombre"]) if cli_ed_row is not None else "")
                         c_raz = fc2.text_input("Razón social (fiscal)", value=str(cli_ed_row.get("razon_social") or "") if cli_ed_row is not None else "")
@@ -15367,7 +15432,7 @@ elif modulo_key == "clientes_facturacion":
                                 iva_defecto=float(c_iva), estado=c_est, notas=c_not,
                             )
                             if ok_c:
-                                st.success(msg_c)
+                                _reset_form_y_avisar("form_cf_cliente_fiscal", msg_c)
                                 st.rerun()
                             else:
                                 st.error(msg_c)
@@ -15411,7 +15476,9 @@ elif modulo_key == "clientes_facturacion":
                     ct_ed_r = ct_df.loc[ct_df["id"] == ct_ed_id].iloc[0]
 
                 with st.container(border=True):
-                    with st.form("form_cf_contrato"):
+                    _mostrar_aviso_form("form_cf_contrato")
+                    _r_form_cf_contrato = _form_rev("form_cf_contrato")
+                    with st.form(f"form_cf_contrato_{_r_form_cf_contrato}"):
                         ct1, ct2, ct3 = st.columns([0.9, 1.3, 1.5])
                         f_ct_cod = ct1.text_input("Código *", value=str(ct_ed_r["codigo"]) if ct_ed_r is not None else f"CTR-{hoy_cf.strftime('%Y')}-{len(ct_df)+1:03d}")
                         cli_ids_ct = cli_df["id"].tolist()
@@ -15454,7 +15521,7 @@ elif modulo_key == "clientes_facturacion":
                                 estado=f_ct_est, notas=f_ct_not, creado_por=usuario_actual["username"],
                             )
                             if ok_ct:
-                                st.success(msg_ct)
+                                _reset_form_y_avisar("form_cf_contrato", msg_ct)
                                 st.rerun()
                             else:
                                 st.error(msg_ct)
@@ -15766,7 +15833,9 @@ elif modulo_key == "clientes_facturacion":
                         mc_pg, sim_pg, _, _, _, tot_pg, pag_pg, sal_pg, _ = _valores_factura_cf(fr_pg)
                         pg2.metric("Saldo Pendiente Factura", f"{sal_pg:,.2f} {sim_pg}")
 
-                        with st.form("form_cf_pago_recibido", clear_on_submit=True):
+                        _mostrar_aviso_form("form_cf_pago_recibido")
+                        _r_form_cf_pago_recibido = _form_rev("form_cf_pago_recibido")
+                        with st.form(f"form_cf_pago_recibido_{_r_form_cf_pago_recibido}"):
                             pp1, pp2, pp3, pp4 = st.columns(4)
                             f_pg_fec = pp1.date_input("Fecha de pago *", value=hoy_cf)
                             f_pg_mon = pp2.number_input(f"Monto recibido ({sim_pg}) *", min_value=0.01, max_value=max(0.01, float(sal_pg)), value=float(sal_pg), step=10.0)
@@ -15780,7 +15849,7 @@ elif modulo_key == "clientes_facturacion":
                                     referencia=f_pg_ref, notas=f_pg_not, registrado_por=usuario_actual["username"],
                                 )
                                 if ok_pg:
-                                    st.success(msg_pg)
+                                    _reset_form_y_avisar("form_cf_pago_recibido", msg_pg)
                                     st.rerun()
                                 else:
                                     st.error(msg_pg)
@@ -15873,7 +15942,9 @@ elif modulo_key == "clientes_facturacion":
         if puede_editar_cf and not cli_df.empty:
             st.subheader("Registrar Reclamación o Gestión de Cobranza")
             with st.container(border=True):
-                with st.form("form_cf_reclamacion", clear_on_submit=True):
+                _mostrar_aviso_form("form_cf_reclamacion")
+                _r_form_cf_reclamacion = _form_rev("form_cf_reclamacion")
+                with st.form(f"form_cf_reclamacion_{_r_form_cf_reclamacion}"):
                     r1, r2, r3, r4 = st.columns([1.3, 1.3, 1.0, 0.9])
                     rc_cli = r1.selectbox("Cliente *", cli_df["id"].tolist(), format_func=lambda x: cli_df.loc[cli_df["id"] == x, "nombre"].values[0])
                     opc_fac_rc = [None] + (fac_df["id"].tolist() if not fac_df.empty else [])
@@ -15896,7 +15967,7 @@ elif modulo_key == "clientes_facturacion":
                             descripcion=rc_desc, proxima_accion=rc_prox,
                         )
                         if ok_r:
-                            st.success(msg_r)
+                            _reset_form_y_avisar("form_cf_reclamacion", msg_r)
                             st.rerun()
                         else:
                             st.error(msg_r)
@@ -16419,7 +16490,9 @@ elif modulo_key == "control_herramientas":
     # 3. Alta de nueva herramienta (con cantidad total en stock y asignación inicial opcional de N unidades)
     st.subheader("3. Registrar Nueva Herramienta")
     with st.container(border=True):
-        with st.form("form_nueva_herramienta"):
+        _mostrar_aviso_form("form_nueva_herramienta")
+        _r_form_nueva_herramienta = _form_rev("form_nueva_herramienta")
+        with st.form(f"form_nueva_herramienta_{_r_form_nueva_herramienta}"):
             nh1, nh2, nh3, nh4 = st.columns([0.9, 1.4, 1.2, 0.8])
             h_cod = nh1.text_input("Código *", placeholder=f"HER-{len(inv_h_df) + 1:03d}")
             h_nom = nh2.text_input("Herramienta / Equipo *", placeholder="Ej. Radio UHF, Bastón, Linterna")
@@ -16481,7 +16554,7 @@ elif modulo_key == "control_herramientas":
                             _sincronizar_estado_herramienta(conn, nuevo_hid)
                         conn.commit()
                         conn.close()
-                        st.success(f"Herramienta registrada correctamente con {int(h_cant_tot)} unidad(es) en stock.")
+                        _reset_form_y_avisar("form_nueva_herramienta", f"Herramienta registrada correctamente con {int(h_cant_tot)} unidad(es) en stock.")
                         st.rerun()
                     except Exception as exc:
                         st.error(f"Error al guardar herramienta: {exc}")
@@ -17162,7 +17235,9 @@ elif modulo_key == "control_disciplinario":
                 idx_sup_def = 0
 
             with st.container(border=True):
-                with st.form("form_falta_v8"):
+                _mostrar_aviso_form("form_falta_v8")
+                _r_form_falta_v8 = _form_rev("form_falta_v8")
+                with st.form(f"form_falta_v8_{_r_form_falta_v8}"):
                     c1, c2 = st.columns(2)
                     f_emp = c1.selectbox(
                         "👤 Empleado involucrado *",
@@ -17276,7 +17351,7 @@ elif modulo_key == "control_disciplinario":
                         st.session_state.pop("disc_prefill", None)
                         st.session_state["ultimo_wa_link"] = wa_url_generado
                         extra_c = (" — " + " | ".join(resumen_canales)) if resumen_canales else ""
-                        st.success(f"✅ Incidencia {cod_inc} registrada ({fecha_msg_legible}){extra_c}")
+                        _reset_form_y_avisar("form_falta_v8", f"✅ Incidencia {cod_inc} registrada ({fecha_msg_legible}){extra_c}")
                         st.rerun()
 
                 if st.session_state.get("ultimo_wa_link"):
@@ -17430,13 +17505,15 @@ elif modulo_key == "control_disciplinario":
                     hide_index=True,
                 )
                 if es_gestor_infracciones:
-                    with st.form("form_nuevo_tipo_infraccion"):
+                    _mostrar_aviso_form("form_nuevo_tipo_infraccion")
+                    _r_form_nuevo_tipo_infraccion = _form_rev("form_nuevo_tipo_infraccion")
+                    with st.form(f"form_nuevo_tipo_infraccion_{_r_form_nuevo_tipo_infraccion}"):
                         cn1, cn2 = st.columns([2.3, 1.0], vertical_alignment="bottom")
                         nuevo_tipo_txt = cn1.text_input("Nueva opción de incidencia", placeholder="Ej. Uso inadecuado de vehículo...")
                         if cn2.form_submit_button("➕ Agregar", type="primary", use_container_width=True):
                             ok_ti, msg_ti = agregar_tipo_infraccion(nuevo_tipo_txt)
                             if ok_ti:
-                                st.success(msg_ti)
+                                _reset_form_y_avisar("form_nuevo_tipo_infraccion", msg_ti)
                                 st.rerun()
                             else:
                                 st.error(msg_ti)
@@ -18264,7 +18341,9 @@ elif modulo_key == "disponibilidad_permisos":
     with tab_reg_aus:
         st.subheader("Registrar Vacaciones, Permiso o Licencia a un Vigilante")
         with st.container(border=True):
-            with st.form("form_ausencia_directa", clear_on_submit=True):
+            _mostrar_aviso_form("form_ausencia_directa")
+            _r_form_ausencia_directa = _form_rev("form_ausencia_directa")
+            with st.form(f"form_ausencia_directa_{_r_form_ausencia_directa}"):
                 ad1, ad2 = st.columns(2)
                 ad_emp_id = ad1.selectbox(
                     "Vigilante *",
@@ -18296,7 +18375,7 @@ elif modulo_key == "disponibilidad_permisos":
                         usuario_actor=usuario_actual,
                     )
                     if ok_ad:
-                        st.success(msg_ad)
+                        _reset_form_y_avisar("form_ausencia_directa", msg_ad)
                         st.rerun()
                     else:
                         st.error(msg_ad)
@@ -18625,11 +18704,16 @@ elif modulo_key == "usuarios_permisos":
                 st.session_state["ops_subvista"] = "servicios"
                 st.rerun()
 
+        _mostrar_aviso_form("loc_acciones")
+        if st.session_state.pop("_reset_crear_loc", False):
+            st.session_state["nueva_loc_nom_in"] = ""
+            st.session_state["nueva_loc_desc_in"] = ""
+
         with st.container(border=True):
             st.markdown("**➕ Crear Nueva Localidad / Zona**")
             cl1, cl2, cl3 = st.columns([1.2, 1.8, 0.9], vertical_alignment="bottom")
-            nueva_loc_nom = cl1.text_input("Nombre de la Localidad *", placeholder="Ej. Málaga, Granada...")
-            nueva_loc_desc = cl2.text_input("Descripción / Zona", placeholder="Ej. Delegación Costa y polígonos")
+            nueva_loc_nom = cl1.text_input("Nombre de la Localidad *", placeholder="Ej. Santo Domingo, Santiago...", key="nueva_loc_nom_in")
+            nueva_loc_desc = cl2.text_input("Descripción / Zona", placeholder="Ej. Zona metropolitana y parques industriales", key="nueva_loc_desc_in")
             if cl3.button("Crear Localidad", key="btn_crear_loc", type="primary", use_container_width=True):
                 if not nueva_loc_nom.strip():
                     st.error("Escribe el nombre de la localidad.")
@@ -18642,7 +18726,8 @@ elif modulo_key == "usuarios_permisos":
                         )
                         conn.commit()
                         conn.close()
-                        st.success(f"Localidad '{nueva_loc_nom.strip()}' creada.")
+                        st.session_state["_reset_crear_loc"] = True
+                        _reset_form_y_avisar("loc_acciones", f"Localidad '{nueva_loc_nom.strip()}' creada.")
                         st.rerun()
                     except Exception as exc:
                         st.error(f"No se pudo crear la localidad: {exc}")
@@ -18652,17 +18737,23 @@ elif modulo_key == "usuarios_permisos":
 
         st.subheader("Localidades Registradas (Editar o Borrar)")
         for l_nom in locs_disp:
-            g_loc_total = puestos_df[puestos_df["localidad"] == l_nom]
+            g_loc_total = puestos_df[puestos_df["localidad"].fillna("").str.strip().str.casefold() == str(l_nom).strip().casefold()]
             desc_loc = loc_desc_map.get(l_nom, "")
-            with st.expander(f"📍 {l_nom} ({len(g_loc_total)} puesto(s)/servicio(s))", expanded=False):
+            exp_loc_open = (
+                st.session_state.get("edit_loc_target") == l_nom
+                or st.session_state.get("del_loc_target") == l_nom
+            )
+            with st.expander(f"📍 {l_nom} ({len(g_loc_total)} puesto(s)/servicio(s))", expanded=exp_loc_open):
                 lc1, lc2, lc3 = st.columns([3.4, 0.95, 0.95], vertical_alignment="center")
                 lc1.caption(f"📝 {desc_loc}" if desc_loc else "Sin descripción registrada.")
                 if lc2.button("✏️ Editar", key=f"btn_edit_loc_{l_nom}", use_container_width=True):
                     st.session_state["edit_loc_target"] = l_nom
                     st.session_state.pop("del_loc_target", None)
+                    st.rerun()
                 if lc3.button("🗑️ Borrar", key=f"btn_del_loc_{l_nom}", use_container_width=True):
                     st.session_state["del_loc_target"] = l_nom
                     st.session_state.pop("edit_loc_target", None)
+                    st.rerun()
 
                 if st.session_state.get("edit_loc_target") == l_nom:
                     with st.container(border=True):
@@ -18675,7 +18766,7 @@ elif modulo_key == "usuarios_permisos":
                                 ok_el, msg_el = editar_localidad(l_nom, e_loc_nom, e_loc_desc)
                                 if ok_el:
                                     st.session_state.pop("edit_loc_target", None)
-                                    st.success(msg_el)
+                                    _reset_form_y_avisar("loc_acciones", msg_el)
                                     st.rerun()
                                 else:
                                     st.error(msg_el)
@@ -18697,7 +18788,7 @@ elif modulo_key == "usuarios_permisos":
                                 ok_dl, msg_dl = eliminar_localidad(l_nom)
                                 if ok_dl:
                                     st.session_state.pop("del_loc_target", None)
-                                    st.success(msg_dl)
+                                    _reset_form_y_avisar("loc_acciones", msg_dl)
                                     st.rerun()
                                 else:
                                     st.error(msg_dl)
@@ -18731,6 +18822,13 @@ elif modulo_key == "usuarios_permisos":
             "Crea la cuenta de la persona que administrará internamente el portal en las áreas que le habilites "
             "(localidades, garitas, usuarios, herramientas, finanzas o supervisión)."
         )
+
+        _mostrar_aviso_form("crear_admin_int")
+        if st.session_state.pop("_reset_crear_admin_int", False):
+            st.session_state["ai_nombre_input"] = ""
+            st.session_state["ai_user_input"] = ""
+            st.session_state["ai_cod_input"] = ""
+            st.session_state["ai_pwd_input"] = ""
 
         with st.container(border=True):
             def _on_ai_nombre_change():
@@ -18807,7 +18905,8 @@ elif modulo_key == "usuarios_permisos":
                     permisos=perm_ai_sel,
                 )
                 if ok_ai:
-                    st.success(msg_ai)
+                    st.session_state["_reset_crear_admin_int"] = True
+                    _reset_form_y_avisar("crear_admin_int", msg_ai)
                     st.rerun()
                 else:
                     st.error(msg_ai)
@@ -19092,22 +19191,25 @@ elif modulo_key == "usuarios_permisos":
 
             with col_pwd_mi:
                 st.markdown(f"**🔐 Cambiar mi contraseña (`@{usuario_actual['username']}`)**")
-                with st.form("form_mi_password"):
-                    mi_nueva_pwd = st.text_input("Nueva contraseña (mín. 4 caracteres)", type="password", key="mi_pwd_1")
-                    mi_conf_pwd = st.text_input("Confirmar nueva contraseña", type="password", key="mi_pwd_2")
+                _mostrar_aviso_form("form_mi_password")
+                _r_mp = _form_rev("form_mi_password")
+                with st.form(f"form_mi_password_{_r_mp}"):
+                    mi_nueva_pwd = st.text_input("Nueva contraseña (mín. 4 caracteres)", type="password", key=f"mi_pwd_1_{_r_mp}")
+                    mi_conf_pwd = st.text_input("Confirmar nueva contraseña", type="password", key=f"mi_pwd_2_{_r_mp}")
                     if st.form_submit_button("🔑 Actualizar mi contraseña", type="primary", use_container_width=True):
                         if mi_nueva_pwd != mi_conf_pwd:
                             st.error("Las contraseñas no coinciden.")
                         else:
                             ok_mp, msg_mp = cambiar_password_usuario(usuario_actual["id"], mi_nueva_pwd)
                             if ok_mp:
-                                st.success("Tu contraseña se actualizó correctamente.")
+                                _reset_form_y_avisar("form_mi_password", "Tu contraseña se actualizó correctamente.", "🔑")
                                 st.rerun()
                             else:
                                 st.error(msg_mp)
 
             with col_pwd_otros:
                 st.markdown("**🛠️ Cambiar contraseña de cualquier usuario**")
+                _mostrar_aviso_form("form_reset_pwd_usuario")
                 usuarios_editables_pwd = (
                     usuarios_lista
                     if es_admin
@@ -19116,7 +19218,8 @@ elif modulo_key == "usuarios_permisos":
                 if not usuarios_editables_pwd:
                     st.info("No hay cuentas disponibles para modificar.")
                 else:
-                    with st.form("form_reset_pwd_usuario"):
+                    _r_pu = _form_rev("form_reset_pwd_usuario")
+                    with st.form(f"form_reset_pwd_usuario_{_r_pu}"):
                         u_pwd_id = st.selectbox(
                             "Usuario",
                             [u["id"] for u in usuarios_editables_pwd],
@@ -19124,19 +19227,27 @@ elif modulo_key == "usuarios_permisos":
                                 f"{u['username']} — {u['nombre_completo']} ({u['rol']})"
                                 for u in usuarios_editables_pwd if u["id"] == uid
                             ),
-                            key="sel_usr_pwd_reset",
+                            key=f"sel_usr_pwd_reset_{_r_pu}",
                         )
-                        nueva_pwd_u = st.text_input("Nueva contraseña asignada", type="password", key="pwd_reset_otro")
+                        nueva_pwd_u = st.text_input("Nueva contraseña asignada", type="password", key=f"pwd_reset_otro_{_r_pu}")
                         if st.form_submit_button("🔄 Actualizar contraseña del usuario", use_container_width=True):
                             ok_pu, msg_pu = cambiar_password_usuario(u_pwd_id, nueva_pwd_u)
                             if ok_pu:
-                                st.success(msg_pu)
+                                _reset_form_y_avisar("form_reset_pwd_usuario", msg_pu, "🔄")
                                 st.rerun()
                             else:
                                 st.error(msg_pu)
 
         # 3. CREAR NUEVO USUARIO
         st.subheader("3. Crear Nuevo Usuario")
+        _mostrar_aviso_form("crear_nuevo_usuario")
+        if st.session_state.pop("_reset_crear_usuario", False):
+            st.session_state["u_nombre_input"] = ""
+            st.session_state["u_username_input"] = ""
+            st.session_state["u_pass_input"] = ""
+            for _ku in ("u_rol_input", "u_loc_input", "u_emp_input"):
+                st.session_state.pop(_ku, None)
+
         with st.container(border=True):
             def _on_nombre_change():
                 st.session_state["u_username_input"] = generar_username_sugerido(st.session_state.get("u_nombre_input", ""))
@@ -19175,7 +19286,8 @@ elif modulo_key == "usuarios_permisos":
                         localidad_asignada=u_loc,
                     )
                     if ok:
-                        st.success(msg)
+                        st.session_state["_reset_crear_usuario"] = True
+                        _reset_form_y_avisar("crear_nuevo_usuario", msg)
                         st.rerun()
                     else:
                         st.error(msg)
