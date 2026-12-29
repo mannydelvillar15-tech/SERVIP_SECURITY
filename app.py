@@ -28,7 +28,11 @@ from auth import (
     obtener_usuario_por_id,
     registrar_acceso_portal,
 )
-from database import get_connection, init_db
+import importlib
+import database as _db_mod
+importlib.reload(_db_mod)
+get_connection = _db_mod.get_connection
+init_db = _db_mod.init_db
 from hardware_service import procesar_marcaje_hardware
 from logic import (
     COBERTURAS_SERVICIO,
