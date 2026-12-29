@@ -4937,6 +4937,142 @@ def crear_o_actualizar_servicio_puesto(
         return True, f"Puesto / servicio '{nom_c}' actualizado correctamente.", int(puesto_id)
 
 
+
+def guardar_garita_catalogo(
+    puesto_id,
+    empresa_id: int,
+    nombre_puesto: str,
+    localidad: str,
+    direccion: str,
+    contacto_nombre: str,
+    contacto_telefono: str,
+    supervisor_usuario_id,
+    estado_servicio: str,
+    codigo_qr: str,
+    latitud: float,
+    longitud: float,
+    radio_metros: float,
+) -> tuple:
+    """
+    Alta o edición del catálogo físico de Garitas / Puestos desde Administración.
+    Usa clientes ya registrados en Clientes y Facturación y preserva cobertura, consignas y tarifas al editar.
+    """
+    nom_c = (nombre_puesto or "").strip()
+    loc_c = (localidad or "").strip()
+    qr_c = (codigo_qr or "").strip().upper()
+    if empresa_id is None:
+        return False, "Selecciona un cliente registrado (créalo primero en Clientes y Facturación si es nuevo).", None
+    if not nom_c or not loc_c or not qr_c:
+        return False, "Nombre de la garita/puesto, localidad y código QR/NFC son obligatorios.", None
+
+    est_c = estado_servicio if estado_servicio in ESTADOS_SERVICIO_OPS else "ACTIVO"
+    sup_v = int(supervisor_usuario_id) if (supervisor_usuario_id is not None and str(supervisor_usuario_id).strip() != "") else None
+
+    conn = get_connection()
+    cli_row = conn.execute(
+        "SELECT id, tarifa_hora_facturada FROM empresas_cliente WHERE id = ?",
+        (int(empresa_id),),
+    ).fetchone()
+    if not cli_row:
+        conn.close()
+        return False, "El cliente seleccionado no existe.", None
+
+    conn.execute("INSERT OR IGNORE INTO localidades (nombre, descripcion) VALUES (?, '')", (loc_c,))
+
+    if puesto_id is None:
+        dup = conn.execute("SELECT id FROM puestos_trabajo WHERE upper(codigo_qr) = upper(?)", (qr_c,)).fetchone()
+        if dup:
+            conn.close()
+            return False, f"Ya existe una garita con el código QR/NFC '{qr_c}'.", None
+        hoy_d = date.today()
+        tar_heredada = float(cli_row["tarifa_hora_facturada"] or 18.0)
+        hor_def = COBERTURAS_SERVICIO["24H_2X12"]["horario_texto"]
+        cur_p = conn.execute(
+            """
+            INSERT INTO puestos_trabajo
+            (empresa_id, nombre, localidad, latitud, longitud, radio_metros, codigo_qr,
+             direccion, contacto_nombre, contacto_telefono, horario_contratado, tipo_cobertura,
+             vigilantes_requeridos, supervisor_usuario_id, tarifa_cliente_hora,
+             fecha_inicio_servicio, fecha_fin_servicio, condiciones_particulares, estado_servicio)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '24H_2X12', 1, ?, ?, ?, ?, '', ?)
+            """,
+            (
+                int(empresa_id), nom_c, loc_c, float(latitud), float(longitud), float(radio_metros), qr_c,
+                (direccion or "").strip(), (contacto_nombre or "").strip(), (contacto_telefono or "").strip(),
+                hor_def, sup_v, tar_heredada,
+                hoy_d.isoformat(), (hoy_d + timedelta(days=365)).isoformat(), est_c,
+            ),
+        )
+        nuevo_pid = int(cur_p.lastrowid)
+        conn.commit()
+        conn.close()
+        return True, f"Garita / puesto '{nom_c}' creado en el catálogo. Ya puedes programar su cobertura en Control de Operaciones.", nuevo_pid
+    else:
+        dup = conn.execute(
+            "SELECT id FROM puestos_trabajo WHERE upper(codigo_qr) = upper(?) AND id != ?",
+            (qr_c, int(puesto_id)),
+        ).fetchone()
+        if dup:
+            conn.close()
+            return False, f"Ya existe otra garita con el código QR/NFC '{qr_c}'.", None
+        conn.execute(
+            """
+            UPDATE puestos_trabajo
+            SET empresa_id = ?, nombre = ?, localidad = ?, latitud = ?, longitud = ?, radio_metros = ?, codigo_qr = ?,
+                direccion = ?, contacto_nombre = ?, contacto_telefono = ?, supervisor_usuario_id = ?, estado_servicio = ?
+            WHERE id = ?
+            """,
+            (
+                int(empresa_id), nom_c, loc_c, float(latitud), float(longitud), float(radio_metros), qr_c,
+                (direccion or "").strip(), (contacto_nombre or "").strip(), (contacto_telefono or "").strip(),
+                sup_v, est_c, int(puesto_id),
+            ),
+        )
+        conn.commit()
+        conn.close()
+        return True, f"Ficha física y geocerca de '{nom_c}' actualizada correctamente.", int(puesto_id)
+
+
+def actualizar_cobertura_operativa_puesto(
+    puesto_id: int,
+    tipo_cobertura: str,
+    horario_contratado: str,
+    vigilantes_requeridos: int,
+    supervisor_usuario_id,
+    estado_servicio: str,
+    condiciones_particulares: str,
+) -> tuple:
+    """Actualiza únicamente cobertura, vigilantes por turno, supervisor, estado y consignas desde Control de Operaciones."""
+    tc_c = tipo_cobertura if tipo_cobertura in COBERTURAS_SERVICIO else "24H_2X12"
+    if tc_c == "PERSONALIZADO":
+        hor_c = (horario_contratado or "").strip()
+        if not hor_c:
+            return False, "Indica el horario personalizado (ej. 07:00–19:00) cuando el esquema es Personalizado."
+    else:
+        hor_c = COBERTURAS_SERVICIO[tc_c]["horario_texto"]
+
+    vig_req = max(1, min(30, int(vigilantes_requeridos or 1)))
+    est_c = estado_servicio if estado_servicio in ESTADOS_SERVICIO_OPS else "ACTIVO"
+    sup_v = int(supervisor_usuario_id) if (supervisor_usuario_id is not None and str(supervisor_usuario_id).strip() != "") else None
+
+    conn = get_connection()
+    row = conn.execute("SELECT nombre FROM puestos_trabajo WHERE id = ?", (int(puesto_id),)).fetchone()
+    if not row:
+        conn.close()
+        return False, "El puesto seleccionado no existe."
+    conn.execute(
+        """
+        UPDATE puestos_trabajo
+        SET tipo_cobertura = ?, horario_contratado = ?, vigilantes_requeridos = ?,
+            supervisor_usuario_id = ?, estado_servicio = ?, condiciones_particulares = ?
+        WHERE id = ?
+        """,
+        (tc_c, hor_c, vig_req, sup_v, est_c, (condiciones_particulares or "").strip(), int(puesto_id)),
+    )
+    conn.commit()
+    conn.close()
+    return True, f"Cobertura y consignas de '{row['nombre']}' actualizadas correctamente."
+
 def generar_plantilla_turnos_servicio(
     puesto_id: int,
     dias_semana: list = None,
@@ -8360,7 +8496,7 @@ if modulo_key == "control_operaciones":
     ops_vistas = ["tablero", "servicios", "radar"]
     ops_etq = {
         "tablero": "📋 Tablero Semanal de Operaciones",
-        "servicios": "🏢 Puestos y Servicios Contratados",
+        "servicios": "🛡️ Cobertura y Consignas",
         "radar": "🚨 Radar de Cobertura y Sustituciones",
     }
     if st.session_state.get("ops_subvista") not in ops_vistas:
@@ -8566,10 +8702,13 @@ if modulo_key == "control_operaciones":
 
                 if blk_sel is not None:
                     d_sel_obj = date.fromisoformat(d_act_iso)
+                    _tar_ops_txt = (
+                        f" · **Tarifa:** {fmt_mon(float(puesto_sel_row['tarifa_hora_facturada']))}/h"
+                        if usuario_actual["rol"] in ("ADMIN", "CONTABLE") else ""
+                    )
                     st.caption(
                         f"**Estado:** {blk_sel['badge']} — {blk_sel['detalle']} · "
-                        f"**Cliente:** {puesto_sel_row['empresa_nombre']} · "
-                        f"**Tarifa:** {fmt_mon(float(puesto_sel_row['tarifa_hora_facturada']))}/h"
+                        f"**Cliente:** {puesto_sel_row['empresa_nombre']}{_tar_ops_txt}"
                     )
 
                     col_acc_izq, col_acc_der = st.columns([1.45, 1.0], gap="medium")
@@ -8745,15 +8884,18 @@ if modulo_key == "control_operaciones":
                                 st.error(msg_nt)
 
     # ==========================================================================
-    # SUBVISTA 2: PUESTOS Y SERVICIOS CONTRATADOS (10 campos completos + Plantilla 24h)
+    # SUBVISTA 2: COBERTURA OPERATIVA Y CONSIGNAS POR PUESTO (Sin duplicar alta física ni tarifas)
     # ==========================================================================
     elif ops_subvista == "servicios":
-        st.subheader("Catálogo de Puestos y Servicios de Seguridad Contratados")
+        st.subheader("Cobertura Operativa y Consignas por Puesto")
+        st.caption(
+            "Configura aquí los turnos requeridos (24h, diurno, nocturno o personalizado), la dotación por turno y las consignas de cada puesto. "
+            "El alta de localidades, garitas físicas y geocercas GPS se centraliza en **🛠️ Administración**, y las tarifas/contratos en **🧾 Clientes y Facturación**."
+        )
 
         if puestos_fil_ops.empty:
             st.info("No hay puestos registrados con los filtros actuales.")
         else:
-            # Resumen de empleados asignados por puesto
             asig_por_puesto = {}
             if not turnos_ops_df.empty:
                 for _, tr in turnos_ops_df.iterrows():
@@ -8762,52 +8904,44 @@ if modulo_key == "control_operaciones":
                         asig_por_puesto.setdefault(pid_t, set()).add(str(tr["nombre_empleado"]))
 
             v_srv = puestos_fil_ops.copy()
-            v_srv["Tarifa Cliente"] = v_srv["tarifa_hora_facturada"].apply(lambda x: f"{fmt_mon(x)}/h")
             v_srv["Empleados Asignados"] = v_srv["id"].apply(
                 lambda pid: ", ".join(sorted(asig_por_puesto.get(int(pid), []))) or "⚠️ Sin asignar"
             )
-            v_srv["Vigencia"] = v_srv.apply(
-                lambda r: f"{r.get('fecha_inicio_servicio') or '—'} → {r.get('fecha_fin_servicio') or '—'}",
-                axis=1,
-            )
+            cols_ops_tbl = [
+                "nombre", "empresa_nombre", "localidad",
+                "horario_contratado", "vigilantes_requeridos",
+                "Empleados Asignados", "supervisor_nombre", "estado_servicio",
+            ]
+            ren_ops_tbl = {
+                "nombre": "Puesto / Garita",
+                "empresa_nombre": "Cliente",
+                "localidad": "Localidad",
+                "horario_contratado": "Horario de Cobertura",
+                "vigilantes_requeridos": "Vig./Turno",
+                "supervisor_nombre": "Supervisor",
+                "estado_servicio": "Estado",
+            }
+            if usuario_actual["rol"] in ("ADMIN", "CONTABLE"):
+                v_srv["Tarifa Cliente"] = v_srv["tarifa_hora_facturada"].apply(lambda x: f"{fmt_mon(x)}/h")
+                cols_ops_tbl.insert(7, "Tarifa Cliente")
+
             st.dataframe(
-                v_srv[
-                    [
-                        "nombre", "empresa_nombre", "localidad", "direccion",
-                        "contacto_nombre", "horario_contratado", "vigilantes_requeridos",
-                        "Empleados Asignados", "supervisor_nombre", "Tarifa Cliente",
-                        "Vigencia", "estado_servicio",
-                    ]
-                ].rename(
-                    columns={
-                        "nombre": "Puesto / Servicio",
-                        "empresa_nombre": "Cliente",
-                        "localidad": "Localidad",
-                        "direccion": "Dirección",
-                        "contacto_nombre": "Contacto Cliente",
-                        "horario_contratado": "Horario Contratado",
-                        "vigilantes_requeridos": "Vig. Req.",
-                        "supervisor_nombre": "Supervisor",
-                        "estado_servicio": "Estado",
-                    }
-                ),
+                v_srv[cols_ops_tbl].rename(columns=ren_ops_tbl),
                 use_container_width=True,
                 hide_index=True,
             )
 
         if puede_editar_ops:
-            st.subheader("Crear o Editar Puesto / Servicio Contratado")
-            modo_srv = st.radio(
-                "Acción",
-                ["✏️ Editar puesto existente", "➕ Nuevo puesto / servicio"],
-                horizontal=True,
-                key="ops_srv_modo",
-            )
-            puesto_edit_obj = None
-            puesto_edit_id = None
-            if modo_srv == "✏️ Editar puesto existente" and not puestos_df.empty:
+            st.subheader("⚙️ Configurar Cobertura, Dotación y Consignas de un Puesto")
+            if puestos_df.empty:
+                st.warning("Aún no existen garitas/puestos registrados en el catálogo.")
+                if permisos.get("usuarios_permisos", False):
+                    if st.button("📍 Ir a Administración → Localidades y Garitas para crear el primero", key="ops_go_adm_garita_empty", type="primary"):
+                        st.session_state["modulo_key"] = "usuarios_permisos"
+                        st.rerun()
+            else:
                 puesto_edit_id = st.selectbox(
-                    "Selecciona el puesto a editar",
+                    "Selecciona el puesto a configurar",
                     puestos_df["id"].tolist(),
                     format_func=lambda x: (
                         f"[{puestos_df.loc[puestos_df['id'] == x, 'localidad'].values[0]}] "
@@ -8818,158 +8952,103 @@ if modulo_key == "control_operaciones":
                 )
                 puesto_edit_obj = puestos_df.loc[puestos_df["id"] == puesto_edit_id].iloc[0]
 
-                # Botón rápido para generar plantilla de turnos (ej. 24h = 06-18 + 18-06) o eliminar puesto
-                gp1, gp2 = st.columns([1.8, 1.0])
-                if gp1.button("⚡ Generar plantilla semanal de turnos según cobertura contratada", key="ops_btn_gen_tpl", use_container_width=True):
+                if permisos.get("usuarios_permisos", False):
+                    gp1, gp2 = st.columns([1.8, 1.2])
+                else:
+                    gp1, gp2 = st.columns([1.0, 0.01])
+
+                if gp1.button("⚡ Generar plantilla semanal de turnos según cobertura", key="ops_btn_gen_tpl", use_container_width=True):
                     ok_g, msg_g = generar_plantilla_turnos_servicio(
                         int(puesto_edit_id),
                         tolerancia_min=tolerancia_ausencia_min,
                         creado_por=usuario_actual["username"],
                     )
                     if ok_g:
-                        st.success(msg_g)
+                        _reset_form_y_avisar("form_ops_cobertura", msg_g, "⚡")
                         st.rerun()
                     else:
                         st.error(msg_g)
-                if usuario_actual["rol"] in ("ADMIN", "ADMIN_INTERNO"):
-                    if gp2.button("🗑️ Eliminar este puesto", key="ops_btn_del_srv_ask", use_container_width=True):
-                        st.session_state["ops_del_srv_confirm"] = int(puesto_edit_id)
 
-                if st.session_state.get("ops_del_srv_confirm") == puesto_edit_id:
-                    with st.container(border=True):
-                        conn_chk = get_connection()
-                        n_f_srv = conn_chk.execute("SELECT COUNT(*) FROM fichajes WHERE puesto_id = ?", (int(puesto_edit_id),)).fetchone()[0]
-                        conn_chk.close()
-                        st.warning(f"¿Seguro que deseas eliminar **{puesto_edit_obj['nombre']}**? Fichajes asociados: **{n_f_srv}**.")
-                        forz_srv = st.checkbox("Eliminar también fichajes históricos de este puesto", value=False, key="ops_chk_forz_del") if n_f_srv > 0 else False
-                        cd1, cd2 = st.columns(2)
-                        if cd1.button("Confirmar eliminación", key="ops_btn_del_srv_yes", type="primary", use_container_width=True):
-                            ok_ds, msg_ds = eliminar_garita(int(puesto_edit_id), forzar_historial=forz_srv)
-                            if ok_ds:
-                                st.session_state.pop("ops_del_srv_confirm", None)
-                                st.success(msg_ds)
+                if permisos.get("usuarios_permisos", False):
+                    if gp2.button("📍 Editar garita / GPS en Administración", key="ops_btn_go_adm_garitas", use_container_width=True):
+                        st.session_state["modulo_key"] = "usuarios_permisos"
+                        st.rerun()
+
+                with st.container(border=True):
+                    _mostrar_aviso_form("form_ops_cobertura")
+                    st.caption(
+                        f"🏢 **Cliente:** {puesto_edit_obj['empresa_nombre']} · "
+                        f"📍 **Ubicación:** {puesto_edit_obj['localidad']} ({puesto_edit_obj.get('direccion') or 'Sin dirección'}) · "
+                        f"📞 **Contacto:** {puesto_edit_obj.get('contacto_nombre') or '—'} ({puesto_edit_obj.get('contacto_telefono') or '—'})"
+                    )
+
+                    cob_keys = list(COBERTURAS_SERVICIO.keys())
+                    cur_cob_k = puesto_edit_obj.get("tipo_cobertura") if puesto_edit_obj.get("tipo_cobertura") in cob_keys else "24H_2X12"
+                    f_tcob = st.selectbox(
+                        "Esquema de cobertura *",
+                        cob_keys,
+                        index=cob_keys.index(cur_cob_k),
+                        format_func=lambda k: COBERTURAS_SERVICIO[k]["label"],
+                        key=f"ops_cob_sel_{puesto_edit_id}",
+                    )
+                    if f_tcob != "PERSONALIZADO":
+                        st.caption(f"🕒 **Horario automático asignado:** `{COBERTURAS_SERVICIO[f_tcob]['horario_texto']}`")
+
+                    _r_ops_cob = _form_rev("form_ops_cobertura")
+                    with st.form(f"form_ops_cobertura_{puesto_edit_id}_{_r_ops_cob}"):
+                        if f_tcob == "PERSONALIZADO":
+                            f_hor_txt = st.text_input(
+                                "Horario personalizado *",
+                                value=str(puesto_edit_obj.get("horario_contratado") or ""),
+                                placeholder="Ej. 07:00–19:00 (Lunes a Sábado)",
+                            )
+                        else:
+                            f_hor_txt = COBERTURAS_SERVICIO[f_tcob]["horario_texto"]
+
+                        sup_ids_f = [None] + [int(u["id"]) for u in supervisores_ops]
+                        sup_map_f = {int(u["id"]): f"{u['nombre_completo']} ({u['rol']})" for u in supervisores_ops}
+                        cur_sup_id = int(puesto_edit_obj["supervisor_usuario_id"]) if pd.notna(puesto_edit_obj.get("supervisor_usuario_id")) else None
+                        idx_sup_f = sup_ids_f.index(cur_sup_id) if cur_sup_id in sup_ids_f else (1 if len(sup_ids_f) > 1 else 0)
+                        idx_es = ESTADOS_SERVICIO_OPS.index(puesto_edit_obj["estado_servicio"]) if puesto_edit_obj.get("estado_servicio") in ESTADOS_SERVICIO_OPS else 0
+
+                        oc1, oc2, oc3 = st.columns([0.85, 1.35, 0.9])
+                        f_vreq = oc1.number_input(
+                            "Vig. por turno *",
+                            min_value=1,
+                            max_value=25,
+                            value=int(puesto_edit_obj.get("vigilantes_requeridos") or 1),
+                            step=1,
+                        )
+                        f_sup_id = oc2.selectbox(
+                            "Supervisor responsable",
+                            sup_ids_f,
+                            index=idx_sup_f,
+                            format_func=lambda x: "Sin asignar" if x is None else sup_map_f.get(x, f"ID {x}"),
+                        )
+                        f_est_s = oc3.selectbox("Estado operativo", ESTADOS_SERVICIO_OPS, index=idx_es)
+
+                        f_cond = st.text_area(
+                            "Consignas y condiciones particulares del servicio (protocolos, rondas, dotación)",
+                            value=str(puesto_edit_obj.get("condiciones_particulares") or ""),
+                            placeholder="Ej. Control de acceso vehicular, rondas cada 2 h, chaleco reflectante, entrega de llaves al encargado...",
+                            height=90,
+                        )
+
+                        if st.form_submit_button("💾 Guardar Cobertura y Consignas", type="primary", use_container_width=True):
+                            ok_op, msg_op = actualizar_cobertura_operativa_puesto(
+                                puesto_id=int(puesto_edit_id),
+                                tipo_cobertura=f_tcob,
+                                horario_contratado=f_hor_txt,
+                                vigilantes_requeridos=int(f_vreq),
+                                supervisor_usuario_id=f_sup_id,
+                                estado_servicio=f_est_s,
+                                condiciones_particulares=f_cond,
+                            )
+                            if ok_op:
+                                _reset_form_y_avisar("form_ops_cobertura", msg_op)
                                 st.rerun()
                             else:
-                                st.error(msg_ds)
-                        if cd2.button("Cancelar", key="ops_btn_del_srv_no", use_container_width=True):
-                            st.session_state.pop("ops_del_srv_confirm", None)
-                            st.rerun()
-
-            with st.container(border=True):
-                _mostrar_aviso_form("form_ops_puesto_servicio")
-                _r_form_ops_puesto_servicio = _form_rev("form_ops_puesto_servicio")
-                with st.form(f"form_ops_puesto_servicio_{_r_form_ops_puesto_servicio}"):
-                    st.markdown("**1. Cliente, Ubicación y Contacto**")
-                    s1, s2, s3 = st.columns([1.2, 1.2, 1.1])
-                    cli_ids_all = [None] + empresas_df["id"].tolist()
-                    idx_cli_def = 0
-                    if puesto_edit_obj is not None and int(puesto_edit_obj["empresa_id"]) in cli_ids_all:
-                        idx_cli_def = cli_ids_all.index(int(puesto_edit_obj["empresa_id"]))
-                    elif len(cli_ids_all) > 1:
-                        idx_cli_def = 1
-                    f_cli_sel = s1.selectbox(
-                        "Cliente *",
-                        cli_ids_all,
-                        index=idx_cli_def,
-                        format_func=lambda x: "➕ Nuevo cliente (escribir al lado)" if x is None else empresas_df.loc[empresas_df["id"] == x, "nombre"].values[0],
-                    )
-                    f_cli_new = s2.text_input("Nombre del nuevo cliente (si elegiste Nuevo)", placeholder="Ej. Grupo Logístico Atlas")
-                    f_p_nom = s3.text_input("Nombre del puesto / servicio *", value=str(puesto_edit_obj["nombre"]) if puesto_edit_obj is not None else "", placeholder="Ej. Acceso Norte 24h")
-
-                    locs_form = sorted(set(puestos_df["localidad"].dropna().tolist()) | set(localidades_df["nombre"].dropna().tolist())) or ["General"]
-                    idx_lf = locs_form.index(puesto_edit_obj["localidad"]) if (puesto_edit_obj is not None and puesto_edit_obj["localidad"] in locs_form) else 0
-                    s4, s5, s6, s7 = st.columns([0.9, 1.4, 1.0, 0.9])
-                    f_loc = s4.selectbox("Localidad *", locs_form, index=idx_lf)
-                    f_dir = s5.text_input("Dirección del servicio *", value=str(puesto_edit_obj.get("direccion") or "") if puesto_edit_obj is not None else "", placeholder="Calle, nave, ciudad")
-                    f_cnom = s6.text_input("Persona de contacto", value=str(puesto_edit_obj.get("contacto_nombre") or "") if puesto_edit_obj is not None else "", placeholder="Nombre y cargo")
-                    f_ctel = s7.text_input("Teléfono contacto", value=str(puesto_edit_obj.get("contacto_telefono") or "") if puesto_edit_obj is not None else "", placeholder="+34...")
-
-                    st.markdown("**2. Cobertura Contratada, Supervisor y Condiciones Comerciales**")
-                    cob_keys = list(COBERTURAS_SERVICIO.keys())
-                    idx_cob = cob_keys.index(puesto_edit_obj["tipo_cobertura"]) if (puesto_edit_obj is not None and puesto_edit_obj.get("tipo_cobertura") in cob_keys) else 0
-                    s8, s9, s10 = st.columns([1.45, 1.35, 0.75])
-                    f_tcob = s8.selectbox("Esquema de cobertura *", cob_keys, index=idx_cob, format_func=lambda k: COBERTURAS_SERVICIO[k]["label"])
-                    f_hor_txt = s9.text_input(
-                        "Horario contratado (detalle)",
-                        value=str(puesto_edit_obj.get("horario_contratado") or "") if puesto_edit_obj is not None else "24 horas (06:00–18:00 / 18:00–06:00)",
-                        placeholder="Ej. 24 horas (06:00–18:00 / 18:00–06:00)",
-                    )
-                    f_vreq = s10.number_input(
-                        "Vig. por turno *",
-                        min_value=1,
-                        max_value=25,
-                        value=int(puesto_edit_obj.get("vigilantes_requeridos") or 1) if puesto_edit_obj is not None else 1,
-                        step=1,
-                    )
-
-                    sup_ids_f = [None] + [int(u["id"]) for u in supervisores_ops]
-                    sup_map_f = {int(u["id"]): f"{u['nombre_completo']} ({u['rol']})" for u in supervisores_ops}
-                    cur_sup_id = int(puesto_edit_obj["supervisor_usuario_id"]) if (puesto_edit_obj is not None and pd.notna(puesto_edit_obj.get("supervisor_usuario_id"))) else None
-                    idx_sup_f = sup_ids_f.index(cur_sup_id) if cur_sup_id in sup_ids_f else (1 if len(sup_ids_f) > 1 else 0)
-
-                    s11, s12, s13, s14, s15 = st.columns([1.25, 0.95, 0.9, 0.9, 0.85])
-                    f_sup_id = s11.selectbox("Supervisor responsable", sup_ids_f, index=idx_sup_f, format_func=lambda x: "Sin asignar" if x is None else sup_map_f.get(x, f"ID {x}"))
-                    tar_def_m = conv(float(puesto_edit_obj["tarifa_hora_facturada"])) if puesto_edit_obj is not None else max(1.0, conv(19.0))
-                    f_tar_mon = s12.number_input(f"Tarifa cliente ({moneda_sim}/h) *", min_value=0.5, max_value=100000.0, value=float(tar_def_m), step=0.5)
-
-                    try:
-                        d_ini_v = date.fromisoformat(str(puesto_edit_obj.get("fecha_inicio_servicio") or "")[:10]) if puesto_edit_obj is not None else hoy_ops
-                    except ValueError:
-                        d_ini_v = hoy_ops
-                    try:
-                        d_fin_v = date.fromisoformat(str(puesto_edit_obj.get("fecha_fin_servicio") or "")[:10]) if puesto_edit_obj is not None else (hoy_ops + timedelta(days=365))
-                    except ValueError:
-                        d_fin_v = hoy_ops + timedelta(days=365)
-
-                    f_fini = s13.date_input("Inicio servicio", value=d_ini_v)
-                    f_ffin = s14.date_input("Fin servicio", value=d_fin_v)
-                    idx_es = ESTADOS_SERVICIO_OPS.index(puesto_edit_obj["estado_servicio"]) if (puesto_edit_obj is not None and puesto_edit_obj.get("estado_servicio") in ESTADOS_SERVICIO_OPS) else 0
-                    f_est_s = s15.selectbox("Estado", ESTADOS_SERVICIO_OPS, index=idx_es)
-
-                    f_cond = st.text_area(
-                        "Condiciones particulares del servicio (consignas, protocolos, dotación)",
-                        value=str(puesto_edit_obj.get("condiciones_particulares") or "") if puesto_edit_obj is not None else "",
-                        placeholder="Ej. Control de acceso vehicular, rondas cada 2 h, chaleco reflectante, entrega de llaves al encargado...",
-                        height=85,
-                    )
-
-                    st.markdown("**3. Geocerca GPS y Código QR / NFC de Garita**")
-                    g1, g2, g3, g4 = st.columns(4)
-                    f_qr = g1.text_input("Código QR / NFC *", value=str(puesto_edit_obj["codigo_qr"]) if puesto_edit_obj is not None else f"QR-SRV-{len(puestos_df)+1:02d}")
-                    f_lat = g2.number_input("Latitud", value=float(puesto_edit_obj["latitud"]) if puesto_edit_obj is not None else 37.389100, format="%.6f")
-                    f_lon = g3.number_input("Longitud", value=float(puesto_edit_obj["longitud"]) if puesto_edit_obj is not None else -5.984500, format="%.6f")
-                    f_rad = g4.number_input("Radio geocerca (m)", min_value=15.0, max_value=1500.0, value=float(puesto_edit_obj["radio_metros"]) if puesto_edit_obj is not None else 80.0, step=10.0)
-
-                    lbl_sub_srv = "💾 Guardar Cambios del Puesto / Servicio" if puesto_edit_id is not None else "➕ Crear Puesto / Servicio Contratado"
-                    if st.form_submit_button(lbl_sub_srv, type="primary", use_container_width=True):
-                        ok_ps, msg_ps, _ = crear_o_actualizar_servicio_puesto(
-                            puesto_id=puesto_edit_id,
-                            empresa_id=f_cli_sel,
-                            nueva_empresa_nombre=f_cli_new,
-                            nombre_puesto=f_p_nom,
-                            localidad=f_loc,
-                            direccion=f_dir,
-                            contacto_nombre=f_cnom,
-                            contacto_telefono=f_ctel,
-                            tipo_cobertura=f_tcob,
-                            horario_contratado=f_hor_txt,
-                            vigilantes_requeridos=int(f_vreq),
-                            supervisor_usuario_id=f_sup_id,
-                            tarifa_cliente_eur=round(f_tar_mon / moneda_tasa, 4),
-                            fecha_inicio_servicio=f_fini.isoformat(),
-                            fecha_fin_servicio=f_ffin.isoformat(),
-                            condiciones_particulares=f_cond,
-                            estado_servicio=f_est_s,
-                            codigo_qr=f_qr,
-                            latitud=f_lat,
-                            longitud=f_lon,
-                            radio_metros=f_rad,
-                        )
-                        if ok_ps:
-                            _reset_form_y_avisar("form_ops_puesto_servicio", msg_ps)
-                            st.rerun()
-                        else:
-                            st.error(msg_ps)
+                                st.error(msg_op)
 
     # ==========================================================================
     # SUBVISTA 3: RADAR DE COBERTURA, HUECOS, SUSTITUCIONES Y HORAS ADICIONALES
@@ -15551,8 +15630,13 @@ elif modulo_key == "clientes_facturacion":
                     use_container_width=True,
                     hide_index=True,
                 )
+            b_cfs1, b_cfs2 = st.columns(2)
+            if permisos.get("usuarios_permisos", False):
+                if b_cfs1.button("📍 Crear / editar garitas y GPS en Administración", key="cf_go_adm_garitas", use_container_width=True):
+                    st.session_state["modulo_key"] = "usuarios_permisos"
+                    st.rerun()
             if permisos.get("control_operaciones", False):
-                if st.button("🛰️ Ir a Control de Operaciones para editar puestos y horarios", key="cf_go_ops_srv"):
+                if b_cfs2.button("🛡️ Configurar cobertura y turnos en Control de Operaciones", key="cf_go_ops_srv", use_container_width=True):
                     st.session_state["modulo_key"] = "control_operaciones"
                     st.session_state["ops_subvista"] = "servicios"
                     st.rerun()
@@ -18684,30 +18768,23 @@ elif modulo_key == "usuarios_permisos":
     st.title("🛠️ Administración del Portal")
     usuarios_lista = listar_usuarios()
     historial_lista = listar_historial_accesos(limite=100)
+    supervisores_adm = [
+        u for u in usuarios_lista
+        if u["rol"] in ("SUPERVISOR", "ADMIN_INTERNO", "ADMIN") and int(u.get("activo") or 0) == 1
+    ]
 
-    tab_loc, tab_admin_int, tab_usr_hist, tab_perm, tab_cfg_gen = st.tabs([
-        "📍 Localidades / Zonas",
-        "👔 Administrador Interno",
-        "👥 Usuarios y Historial de Accesos",
+    tab_loc, tab_usr_hist, tab_perm, tab_cfg_gen = st.tabs([
+        "📍 Localidades y Garitas",
+        "👥 Usuarios y Accesos",
         "🎛️ Permisos por Sección",
         "⚙️ Configuración General",
     ])
 
     # --------------------------------------------------------------------------
-    # 1. LOCALIDADES Y GARITAS / PUESTOS (1 localidad -> 1 o más garitas)
+    # 1. CATÁLOGO MAESTRO DE LOCALIDADES Y GARITAS / PUESTOS FÍSICOS
     # --------------------------------------------------------------------------
     with tab_loc:
-        st.subheader("Gestión de Localidades y Zonas Operativas")
-        st.info(
-            "🛰️ La creación, edición de tarifas, cobertura 24/7 y ficha contractual de **Puestos y Servicios de Seguridad** "
-            "ahora se gestionan de forma centralizada en **Control de Operaciones**."
-        )
-        if permisos.get("control_operaciones", False):
-            if st.button("🛰️ Ir a Control de Operaciones → Puestos y Servicios", key="adm_go_ops_srv", type="primary", use_container_width=True):
-                st.session_state["modulo_key"] = "control_operaciones"
-                st.session_state["ops_subvista"] = "servicios"
-                st.rerun()
-
+        st.subheader("1. Localidades y Zonas Operativas")
         _mostrar_aviso_form("loc_acciones")
         if st.session_state.pop("_reset_crear_loc", False):
             st.session_state["nueva_loc_nom_in"] = ""
@@ -18739,7 +18816,6 @@ elif modulo_key == "usuarios_permisos":
         locs_disp = sorted(set(puestos_df["localidad"].dropna().tolist()) | set(localidades_df["nombre"].dropna().tolist()))
         loc_desc_map = {r["nombre"]: (r["descripcion"] or "") for _, r in localidades_df.iterrows()}
 
-        st.subheader("Localidades Registradas (Editar o Borrar)")
         for l_nom in locs_disp:
             g_loc_total = puestos_df[puestos_df["localidad"].fillna("").str.strip().str.casefold() == str(l_nom).strip().casefold()]
             desc_loc = loc_desc_map.get(l_nom, "")
@@ -18747,7 +18823,7 @@ elif modulo_key == "usuarios_permisos":
                 st.session_state.get("edit_loc_target") == l_nom
                 or st.session_state.get("del_loc_target") == l_nom
             )
-            with st.expander(f"📍 {l_nom} ({len(g_loc_total)} puesto(s)/servicio(s))", expanded=exp_loc_open):
+            with st.expander(f"📍 {l_nom} ({len(g_loc_total)} garita(s)/puesto(s))", expanded=exp_loc_open):
                 lc1, lc2, lc3 = st.columns([3.4, 0.95, 0.95], vertical_alignment="center")
                 lc1.caption(f"📝 {desc_loc}" if desc_loc else "Sin descripción registrada.")
                 if lc2.button("✏️ Editar", key=f"btn_edit_loc_{l_nom}", use_container_width=True):
@@ -18781,7 +18857,7 @@ elif modulo_key == "usuarios_permisos":
                 if st.session_state.get("del_loc_target") == l_nom:
                     with st.container(border=True):
                         if len(g_loc_total) > 0:
-                            st.warning(f"La localidad **{l_nom}** tiene **{len(g_loc_total)} puesto(s)** asociados. Reasígnalos desde Control de Operaciones antes de borrarla.")
+                            st.warning(f"La localidad **{l_nom}** tiene **{len(g_loc_total)} garita(s)** asociadas. Reasígnalas o elimínalas en el catálogo de Garitas más abajo antes de borrar esta localidad.")
                             if st.button("Entendido", key=f"btn_ok_warn_loc_{l_nom}"):
                                 st.session_state.pop("del_loc_target", None)
                                 st.rerun()
@@ -18802,11 +18878,11 @@ elif modulo_key == "usuarios_permisos":
 
                 if not g_loc_total.empty:
                     st.dataframe(
-                        g_loc_total[["nombre", "empresa_nombre", "horario_contratado", "supervisor_nombre", "estado_servicio"]].rename(
+                        g_loc_total[["nombre", "empresa_nombre", "codigo_qr", "supervisor_nombre", "estado_servicio"]].rename(
                             columns={
-                                "nombre": "Puesto / Servicio",
+                                "nombre": "Garita / Puesto",
                                 "empresa_nombre": "Cliente",
-                                "horario_contratado": "Horario",
+                                "codigo_qr": "Código QR/NFC",
                                 "supervisor_nombre": "Supervisor",
                                 "estado_servicio": "Estado",
                             }
@@ -18815,108 +18891,192 @@ elif modulo_key == "usuarios_permisos":
                         hide_index=True,
                     )
 
-    # --------------------------------------------------------------------------
-    # 2. ADMINISTRADOR INTERNO (CREAR CUENTA CON PERMISOS ASIGNABLES)
-    # --------------------------------------------------------------------------
-    with tab_admin_int:
-        st.subheader("Administradores Internos")
-        admins_internos = [u for u in usuarios_lista if u["rol"] == "ADMIN_INTERNO"]
-        st.markdown(f"📌 **Activos actualmente:** `{len(admins_internos)}` administrador(es) interno(s)")
+        st.divider()
+        st.subheader("2. Catálogo de Garitas / Puestos Físicos (Ubicación, Geocerca GPS y QR)")
         st.caption(
-            "Crea la cuenta de la persona que administrará internamente el portal en las áreas que le habilites "
-            "(localidades, garitas, usuarios, herramientas, finanzas o supervisión)."
+            "Alta, edición física y geocerca GPS de cada puesto de vigilancia. "
+            "Los **Clientes y Tarifas** se crean en **🧾 Clientes y Facturación** y la **Cobertura / Turnos** se ajusta en **🛰️ Control de Operaciones**."
         )
+        _mostrar_aviso_form("form_adm_garita")
 
-        _mostrar_aviso_form("crear_admin_int")
-        if st.session_state.pop("_reset_crear_admin_int", False):
-            st.session_state["ai_nombre_input"] = ""
-            st.session_state["ai_user_input"] = ""
-            st.session_state["ai_cod_input"] = ""
-            st.session_state["ai_pwd_input"] = ""
-
-        with st.container(border=True):
-            def _on_ai_nombre_change():
-                st.session_state["ai_user_input"] = generar_username_sugerido(st.session_state.get("ai_nombre_input", ""))
-
-            cai1, cai2 = st.columns(2)
-            ai_nombre = cai1.text_input(
-                "Nombre Completo *",
-                key="ai_nombre_input",
-                on_change=_on_ai_nombre_change,
-                placeholder="Ej. Carlos López",
+        if not puestos_df.empty:
+            v_gar = puestos_df.copy()
+            v_gar["Geocerca"] = v_gar.apply(
+                lambda r: f"{float(r['latitud']):.5f}, {float(r['longitud']):.5f} (±{float(r['radio_metros']):.0f} m)",
+                axis=1,
             )
-            ai_loc = cai2.selectbox(
-                "Localidad / Zona *",
-                ["Todas"] + locs_disp,
-                key="ai_loc_input",
+            st.dataframe(
+                v_gar[[
+                    "localidad", "nombre", "empresa_nombre", "direccion",
+                    "contacto_nombre", "codigo_qr", "Geocerca", "supervisor_nombre", "estado_servicio",
+                ]].rename(columns={
+                    "localidad": "Localidad",
+                    "nombre": "Garita / Puesto",
+                    "empresa_nombre": "Cliente",
+                    "direccion": "Dirección",
+                    "contacto_nombre": "Contacto",
+                    "codigo_qr": "QR / NFC",
+                    "supervisor_nombre": "Supervisor",
+                    "estado_servicio": "Estado",
+                }),
+                use_container_width=True,
+                hide_index=True,
             )
 
-            cai3, cai4, cai5 = st.columns(3)
-            ai_user = cai3.text_input(
-                "Usuario de Acceso *",
-                key="ai_user_input",
-                disabled=True,
-                help="Generado automáticamente (ej. C.Lopez).",
+        if empresas_df.empty:
+            st.warning("Primero debes registrar al menos un cliente en **🧾 Clientes y Facturación** antes de crear una garita.")
+        else:
+            ga_top1, ga_top2 = st.columns([2.2, 1.1], vertical_alignment="center")
+            modo_gar = ga_top1.radio(
+                "Acción sobre garita / puesto",
+                ["➕ Nueva garita / puesto", "✏️ Editar garita existente"],
+                horizontal=True,
+                key="adm_garita_modo",
             )
-            ai_cod = cai4.text_input("Código de Empleado (Opcional)", placeholder="Ej. EMP-002", key="ai_cod_input")
-            ai_pwd = cai5.text_input("Contraseña / PIN (mín. 4 car.) *", type="password", key="ai_pwd_input")
-
-            st.markdown("**Permisos habilitados para este Administrador Interno:**")
-            p_ai_1, p_ai_2 = st.columns(2)
-            perm_ai_sel = {}
-            defaults_ai_init = {
-                "monitor_garitas": True,
-                "control_personal": True,
-                "control_herramientas": True,
-                "control_disciplinario": True,
-                "prediccion_ml": True,
-                "finanzas_contabilidad": False,
-                "dashboard_costes": True,
-                "hardware_rfid": True,
-                "ver_claves_usuarios": False,
-                "usuarios_permisos": False,
-                "marcaje_movil": True,
-                "mi_portal_horas": False,
-                "mis_faltas": False,
-                "notificaciones_vigilante": False,
-                "enviar_notificaciones": True,
-                "reportar_incidencia": False,
-                "solicitar_permiso": False,
-                "gestion_incidencias": True,
-                "disponibilidad_permisos": True,
-            }
-            for idx_k, (sk, sm) in enumerate(SECCIONES_PORTAL.items()):
-                col_d = p_ai_1 if idx_k % 2 == 0 else p_ai_2
-                perm_ai_sel[sk] = col_d.checkbox(
-                    sm["label"],
-                    value=defaults_ai_init.get(sk, False),
-                    key=f"ai_perm_{sk}",
-                )
-
-            if st.button("➕ Crear Administrador Interno", type="primary", use_container_width=True):
-                emp_match = None
-                if ai_cod.strip():
-                    m_emp = empleados_df[empleados_df["codigo"].str.upper() == ai_cod.strip().upper()]
-                    if not m_emp.empty:
-                        emp_match = int(m_emp.iloc[0]["id"])
-                ok_ai, msg_ai = crear_usuario(
-                    username=ai_user,
-                    password=ai_pwd,
-                    nombre_completo=ai_nombre,
-                    rol="ADMIN_INTERNO",
-                    empleado_id=emp_match,
-                    localidad_asignada=ai_loc,
-                    permisos=perm_ai_sel,
-                )
-                if ok_ai:
-                    st.session_state["_reset_crear_admin_int"] = True
-                    _reset_form_y_avisar("crear_admin_int", msg_ai)
+            if permisos.get("clientes_facturacion", False):
+                if ga_top2.button("🧾 Crear nuevo cliente", key="adm_btn_go_crm_cli", use_container_width=True):
+                    st.session_state["modulo_key"] = "clientes_facturacion"
+                    st.session_state["cf_subvista"] = "clientes"
                     st.rerun()
-                else:
-                    st.error(msg_ai)
+
+            gar_edit_obj = None
+            gar_edit_id = None
+            if modo_gar == "✏️ Editar garita existente" and not puestos_df.empty:
+                gsel1, gsel2 = st.columns([2.6, 1.0], vertical_alignment="bottom")
+                gar_edit_id = gsel1.selectbox(
+                    "Selecciona la garita a editar",
+                    puestos_df["id"].tolist(),
+                    format_func=lambda x: (
+                        f"[{puestos_df.loc[puestos_df['id'] == x, 'localidad'].values[0]}] "
+                        f"{puestos_df.loc[puestos_df['id'] == x, 'nombre'].values[0]} — "
+                        f"{puestos_df.loc[puestos_df['id'] == x, 'empresa_nombre'].values[0]}"
+                    ),
+                    key="adm_garita_edit_sel",
+                )
+                gar_edit_obj = puestos_df.loc[puestos_df["id"] == gar_edit_id].iloc[0]
+                if gsel2.button("🗑️ Eliminar esta garita", key="adm_btn_del_gar_ask", use_container_width=True):
+                    st.session_state["adm_del_gar_confirm"] = int(gar_edit_id)
+
+                if st.session_state.get("adm_del_gar_confirm") == gar_edit_id:
+                    with st.container(border=True):
+                        conn_chk_g = get_connection()
+                        n_f_gar = conn_chk_g.execute("SELECT COUNT(*) FROM fichajes WHERE puesto_id = ?", (int(gar_edit_id),)).fetchone()[0]
+                        conn_chk_g.close()
+                        st.warning(f"¿Seguro que deseas eliminar **{gar_edit_obj['nombre']}**? Fichajes históricos asociados: **{n_f_gar}**.")
+                        forz_gar = st.checkbox("Eliminar también fichajes históricos de esta garita", value=False, key="adm_chk_forz_del_gar") if n_f_gar > 0 else False
+                        gd1, gd2 = st.columns(2)
+                        if gd1.button("Confirmar eliminación", key="adm_btn_del_gar_yes", type="primary", use_container_width=True):
+                            ok_dg, msg_dg = eliminar_garita(int(gar_edit_id), forzar_historial=forz_gar)
+                            if ok_dg:
+                                st.session_state.pop("adm_del_gar_confirm", None)
+                                _reset_form_y_avisar("form_adm_garita", msg_dg)
+                                st.rerun()
+                            else:
+                                st.error(msg_dg)
+                        if gd2.button("Cancelar", key="adm_btn_del_gar_no", use_container_width=True):
+                            st.session_state.pop("adm_del_gar_confirm", None)
+                            st.rerun()
+
+            with st.container(border=True):
+                _r_adm_gar = _form_rev("form_adm_garita")
+                _gar_fkey = f"form_adm_garita_{gar_edit_id or 'new'}_{_r_adm_gar}"
+                with st.form(_gar_fkey):
+                    st.markdown("**1. Identificación, Cliente y Contacto**")
+                    cli_ids_adm = empresas_df["id"].tolist()
+                    idx_cli_adm = cli_ids_adm.index(int(gar_edit_obj["empresa_id"])) if (gar_edit_obj is not None and int(gar_edit_obj["empresa_id"]) in cli_ids_adm) else 0
+                    locs_adm_f = locs_disp if locs_disp else ["General"]
+                    idx_loc_adm = locs_adm_f.index(gar_edit_obj["localidad"]) if (gar_edit_obj is not None and gar_edit_obj["localidad"] in locs_adm_f) else 0
+
+                    gc1, gc2, gc3 = st.columns([1.2, 1.35, 0.95])
+                    g_cli_id = gc1.selectbox(
+                        "Cliente registrado *",
+                        cli_ids_adm,
+                        index=idx_cli_adm,
+                        format_func=lambda x: empresas_df.loc[empresas_df["id"] == x, "nombre"].values[0],
+                    )
+                    g_p_nom = gc2.text_input(
+                        "Nombre de la garita / puesto *",
+                        value=str(gar_edit_obj["nombre"]) if gar_edit_obj is not None else "",
+                        placeholder="Ej. Garita Principal / Acceso Norte",
+                    )
+                    g_loc = gc3.selectbox("Localidad *", locs_adm_f, index=idx_loc_adm)
+
+                    gc4, gc5, gc6 = st.columns([1.45, 1.0, 0.9])
+                    g_dir = gc4.text_input(
+                        "Dirección física *",
+                        value=str(gar_edit_obj.get("direccion") or "") if gar_edit_obj is not None else "",
+                        placeholder="Ej. Av. Abraham Lincoln #45, Santo Domingo",
+                    )
+                    g_cnom = gc5.text_input(
+                        "Persona de contacto",
+                        value=str(gar_edit_obj.get("contacto_nombre") or "") if gar_edit_obj is not None else "",
+                        placeholder="Nombre y cargo",
+                    )
+                    g_ctel = gc6.text_input(
+                        "Teléfono contacto",
+                        value=str(gar_edit_obj.get("contacto_telefono") or "") if gar_edit_obj is not None else "",
+                        placeholder="+1 809...",
+                    )
+
+                    sup_ids_a = [None] + [int(u["id"]) for u in supervisores_adm]
+                    sup_map_a = {int(u["id"]): f"{u['nombre_completo']} ({u['rol']})" for u in supervisores_adm}
+                    cur_sup_a = int(gar_edit_obj["supervisor_usuario_id"]) if (gar_edit_obj is not None and pd.notna(gar_edit_obj.get("supervisor_usuario_id"))) else None
+                    idx_sup_a = sup_ids_a.index(cur_sup_a) if cur_sup_a in sup_ids_a else (1 if len(sup_ids_a) > 1 else 0)
+                    idx_est_a = ESTADOS_SERVICIO_OPS.index(gar_edit_obj["estado_servicio"]) if (gar_edit_obj is not None and gar_edit_obj.get("estado_servicio") in ESTADOS_SERVICIO_OPS) else 0
+
+                    gc7, gc8 = st.columns([1.4, 0.9])
+                    g_sup_id = gc7.selectbox("Supervisor asignado", sup_ids_a, index=idx_sup_a, format_func=lambda x: "Sin asignar" if x is None else sup_map_a.get(x, f"ID {x}"))
+                    g_est = gc8.selectbox("Estado", ESTADOS_SERVICIO_OPS, index=idx_est_a)
+
+                    st.markdown("**2. Geocerca GPS y Código QR / NFC de Garita**")
+                    gg1, gg2, gg3, gg4 = st.columns(4)
+                    g_qr = gg1.text_input(
+                        "Código QR / NFC *",
+                        value=str(gar_edit_obj["codigo_qr"]) if gar_edit_obj is not None else f"QR-GAR-{len(puestos_df)+1:02d}",
+                    )
+                    g_lat = gg2.number_input(
+                        "Latitud",
+                        value=float(gar_edit_obj["latitud"]) if gar_edit_obj is not None else 18.486100,
+                        format="%.6f",
+                    )
+                    g_lon = gg3.number_input(
+                        "Longitud",
+                        value=float(gar_edit_obj["longitud"]) if gar_edit_obj is not None else -69.931200,
+                        format="%.6f",
+                    )
+                    g_rad = gg4.number_input(
+                        "Radio geocerca (m)",
+                        min_value=15.0,
+                        max_value=1500.0,
+                        value=float(gar_edit_obj["radio_metros"]) if gar_edit_obj is not None else 80.0,
+                        step=10.0,
+                    )
+
+                    lbl_sub_gar = "💾 Guardar Cambios de la Garita" if gar_edit_id is not None else "➕ Crear Garita / Puesto"
+                    if st.form_submit_button(lbl_sub_gar, type="primary", use_container_width=True):
+                        ok_gg, msg_gg, _ = guardar_garita_catalogo(
+                            puesto_id=gar_edit_id,
+                            empresa_id=int(g_cli_id),
+                            nombre_puesto=g_p_nom,
+                            localidad=g_loc,
+                            direccion=g_dir,
+                            contacto_nombre=g_cnom,
+                            contacto_telefono=g_ctel,
+                            supervisor_usuario_id=g_sup_id,
+                            estado_servicio=g_est,
+                            codigo_qr=g_qr,
+                            latitud=g_lat,
+                            longitud=g_lon,
+                            radio_metros=g_rad,
+                        )
+                        if ok_gg:
+                            _reset_form_y_avisar("form_adm_garita", msg_gg)
+                            st.rerun()
+                        else:
+                            st.error(msg_gg)
 
     # --------------------------------------------------------------------------
-    # 3. USUARIOS REGISTRADOS (ESTILO FILAS LIMPIAS) + HISTORIAL DE ACCESOS
+    # 2. USUARIOS REGISTRADOS (UNIFICADO PARA TODOS LOS ROLES) + HISTORIAL DE ACCESOS
     # --------------------------------------------------------------------------
     with tab_usr_hist:
         puede_ver_claves = bool(permisos.get("ver_claves_usuarios", es_admin))
@@ -19277,6 +19437,22 @@ elif modulo_key == "usuarios_permisos":
                 key="u_emp_input",
             )
 
+            perm_custom_nuevo = None
+            if u_rol == "ADMIN_INTERNO":
+                with st.expander("🎛️ Personalizar permisos iniciales de este Administrador Interno (opcional)", expanded=False):
+                    st.caption("Si no cambias nada, se asigna la plantilla operativa de Administrador Interno y podrás ajustarla en **Permisos por Sección**.")
+                    p_ai_1, p_ai_2 = st.columns(2)
+                    perm_custom_nuevo = {}
+                    _def_ai = dict(PERMISOS_POR_DEFECTO.get("SUPERVISOR", {}))
+                    _def_ai["clientes_facturacion"] = True
+                    for idx_k, (sk, sm) in enumerate(SECCIONES_PORTAL.items()):
+                        col_d = p_ai_1 if idx_k % 2 == 0 else p_ai_2
+                        perm_custom_nuevo[sk] = col_d.checkbox(
+                            sm["label"],
+                            value=bool(_def_ai.get(sk, False)),
+                            key=f"u_new_ai_perm_{sk}",
+                        )
+
             if st.button("➕ Crear usuario", type="primary", use_container_width=True):
                 if u_rol == "EMPLEADO" and u_emp_id is None:
                     st.error("Para el rol EMPLEADO debes vincular un perfil de vigilante.")
@@ -19288,6 +19464,7 @@ elif modulo_key == "usuarios_permisos":
                         rol=u_rol,
                         empleado_id=u_emp_id,
                         localidad_asignada=u_loc,
+                        permisos=perm_custom_nuevo,
                     )
                     if ok:
                         st.session_state["_reset_crear_usuario"] = True
